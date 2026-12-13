@@ -153,6 +153,9 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
     // The plugin stays in dbWriteSeeded until the record no longer lists it,
     // so a failed write is written again by the next try.
     const unseedDbWrite = (pluginName: string): Promise<void> => {
+        // A plugin the record does not list has nothing to withdraw, so it
+        // never waits behind another plugin's record write.
+        if (!deps.dbWriteSeed || !dbWriteSeeded.has(pluginName)) return Promise.resolve()
         const run = seedRecordChain.catch(() => {}).then(async () => {
             const seed = deps.dbWriteSeed
             if (!seed || !dbWriteSeeded.has(pluginName)) return

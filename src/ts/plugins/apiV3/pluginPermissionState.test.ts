@@ -23,6 +23,7 @@ function makeHarness(initialState: PersistedPluginPermissionState | null = null,
     let seedReadFailures = 0
     let seedWriteFailures = 0
     let seedReadGate: Promise<void> | null = null
+    let seedWriteGate: Promise<void> | null = null
     let removeCount = 0
     const writes: PersistedPluginPermissionState[] = []
     const seedWrites: DbWriteSeedRecord[] = []
@@ -52,6 +53,7 @@ function makeHarness(initialState: PersistedPluginPermissionState | null = null,
                     return seedRecord ? structuredClone(seedRecord) : null
                 },
                 write: async (record: DbWriteSeedRecord) => {
+                    if (seedWriteGate) await seedWriteGate
                     if (seedWriteFailures > 0) {
                         seedWriteFailures--
                         throw new Error('seed write failed')
@@ -81,6 +83,15 @@ function makeHarness(initialState: PersistedPluginPermissionState | null = null,
             seedReadGate = gate.promise
             return () => {
                 seedReadGate = null
+                gate.resolve()
+            }
+        },
+        /** Seed writes wait (a link that never answers) until the returned release is called. */
+        holdSeedWrites: () => {
+            const gate = deferred<void>()
+            seedWriteGate = gate.promise
+            return () => {
+                seedWriteGate = null
                 gate.resolve()
             }
         },
@@ -753,6 +764,27 @@ describe('dbWrite seed for plugins installed at the update', () => {
         expect((await harness.manager.listStates('A')).dbWrite).toBe('denied')
         expect(harness.getSeedRecord()!.plugins).not.toContain('A')
         expect(prompt).not.toHaveBeenCalled()
+    })
+
+    it('a plugin the seed record does not list never waits behind another plugin\'s record write', async () => {
+        const harness = makeHarness(undefined, { installed: ['A'] })
+        await harness.manager.prepare()
+        expect(harness.getSeedRecord()!.plugins).toEqual(['A'])
+        harness.installed.push('Later')
+
+        // A's Ask withdraws A from the record; that write never answers for now.
+        const release = harness.holdSeedWrites()
+        const askA = track(harness.manager.setPreset('A', 'dbWrite', 'unset'))
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setTimeout(resolve, 0))
+        expect(askA.settled).toBe(false)
+
+        // Later was installed after the seed, so it has nothing to withdraw.
+        await settlesSoon(harness.manager.setPreset('Later', 'dbWrite', 'denied'))
+        expect((await settlesSoon(harness.manager.listStates('Later'))).dbWrite).toBe('denied')
+
+        release()
+        await waitFor(() => askA.settled)
+        expect(harness.getSeedRecord()!.plugins).toEqual([])
     })
 
     it('a plugin set to Allow or Block answers while the seed write keeps failing', async () => {
