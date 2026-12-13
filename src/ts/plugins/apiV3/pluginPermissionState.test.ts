@@ -757,13 +757,40 @@ describe('dbWrite seed for plugins installed at the update', () => {
         expect(await settlesSoon(harness.manager.getPermissionDecision('B', 'dbWrite', 'periodically', prompt)))
             .toEqual({ granted: true, waited: false })
 
-        // A's later Block still runs after its Ask, in call order.
-        const blockA = track(harness.manager.setPreset('A', 'dbWrite', 'denied'))
+        // A's later Allow needs no seed, yet waits for A's own Ask: it must not
+        // overtake it and then be overwritten by it.
+        const allowA = track(harness.manager.setPreset('A', 'dbWrite', 'granted'))
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setTimeout(resolve, 0))
+        expect(allowA.settled).toBe(false)
         release()
-        await waitFor(() => askA.settled && blockA.settled)
-        expect((await harness.manager.listStates('A')).dbWrite).toBe('denied')
+        await waitFor(() => askA.settled && allowA.settled)
+        expect(askA.error).toBeUndefined()
+        expect(allowA.error).toBeUndefined()
+        expect((await harness.manager.listStates('A')).dbWrite).toBe('granted')
         expect(harness.getSeedRecord()!.plugins).not.toContain('A')
         expect(prompt).not.toHaveBeenCalled()
+    })
+
+    it('a plugin\'s dbWrite choices apply in call order even when one settles while others still run', async () => {
+        const harness = makeHarness(undefined, { installed: ['A'] })
+        await harness.manager.prepare()
+        expect(harness.getSeedRecord()!.plugins).toEqual(['A'])
+
+        // 1 (Allow) and 2 (Ask, whose seed withdrawal never answers for now) queue together.
+        const release = harness.holdSeedWrites()
+        const first = track(harness.manager.setPreset('A', 'dbWrite', 'granted'))
+        const second = track(harness.manager.setPreset('A', 'dbWrite', 'unset'))
+        await waitFor(() => first.settled)
+        expect(second.settled).toBe(false)
+
+        // 3 (Allow) arrives after 1 settled while 2 still runs: it waits for 2.
+        const third = track(harness.manager.setPreset('A', 'dbWrite', 'granted'))
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setTimeout(resolve, 0))
+        expect(third.settled).toBe(false)
+        release()
+        await waitFor(() => second.settled && third.settled)
+        expect([first.error, second.error, third.error]).toEqual([undefined, undefined, undefined])
+        expect((await harness.manager.listStates('A')).dbWrite).toBe('granted')
     })
 
     it('a plugin the seed record does not list never waits behind another plugin\'s record write', async () => {
@@ -784,7 +811,57 @@ describe('dbWrite seed for plugins installed at the update', () => {
 
         release()
         await waitFor(() => askA.settled)
+        expect(askA.error).toBeUndefined()
         expect(harness.getSeedRecord()!.plugins).toEqual([])
+        expect((await harness.manager.listStates('A')).dbWrite).toBe('unset')
+    })
+
+    it('a reset called after a dbWrite choice that still waits on the seed wins over it', async () => {
+        const harness = makeHarness(undefined, { installed: ['A'] })
+        const release = harness.holdSeedReads()
+        const prompt = vi.fn(async () => true)
+
+        // Block waits for the seed record, whose read does not answer yet.
+        const blockA = track(harness.manager.setPreset('A', 'dbWrite', 'denied'))
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setTimeout(resolve, 0))
+        expect(blockA.settled).toBe(false)
+
+        // The user then resets A; the reset is not held up by the seed read.
+        await settlesSoon(harness.manager.resetPlugin('A'))
+
+        release()
+        await waitFor(() => blockA.settled)
+        expect(blockA.error).toBeUndefined()
+        // The reset came later: A keeps its seeded Allow and stays in the record.
+        expect((await harness.manager.listStates('A')).dbWrite).toBe('granted')
+        expect(harness.getSeedRecord()!.plugins).toEqual(['A'])
+        expect(await settlesSoon(harness.manager.getPermissionDecision('A', 'dbWrite', 'periodically', prompt)))
+            .toEqual({ granted: true, waited: false })
+        expect(prompt).not.toHaveBeenCalled()
+    })
+
+    it('a dbWrite call that raced a reset reads the seed before asking', async () => {
+        const harness = makeHarness({
+            given: [permissionKeyOf('A', 'dbWrite')],
+            denied: [],
+            explicitDenied: [],
+            cache: [],
+        }, { installed: ['A'], seedRecord: { seededAt: 1, plugins: ['A'] } })
+        const release = harness.holdSeedReads()
+        const prompt = vi.fn(async () => true)
+
+        // The call starts while A still has its own Allow, and the reset clears it.
+        const reset = track(harness.manager.resetPlugin('A'))
+        const decision = track(harness.manager.getPermissionDecision('A', 'dbWrite', 'periodically', prompt))
+        await waitFor(() => reset.settled)
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setTimeout(resolve, 0))
+        expect(prompt).not.toHaveBeenCalled()
+
+        release()
+        await waitFor(() => decision.settled)
+        expect(decision.error).toBeUndefined()
+        expect(decision.value).toEqual({ granted: true, waited: false })
+        expect(prompt).not.toHaveBeenCalled()
     })
 
     it('a plugin set to Allow or Block answers while the seed write keeps failing', async () => {
