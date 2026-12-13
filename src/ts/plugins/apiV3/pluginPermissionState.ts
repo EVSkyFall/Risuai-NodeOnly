@@ -104,9 +104,12 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
     // never the other permissions.
     let dbWriteSeedLoaded = !deps.dbWriteSeed
     let dbWriteSeedPromise: Promise<void> | null = null
-    // dbWrite presets, one at a time in call order: withdrawing a plugin from
-    // the seed is a read-modify-write of the record.
-    let dbWritePresetChain: Promise<unknown> = Promise.resolve()
+    // dbWrite presets run one at a time per plugin, in call order, so one
+    // plugin waiting on the seed record never holds up another's choice.
+    const dbWritePresetChains = new Map<string, Promise<unknown>>()
+    // Withdrawals from the seed record are a read-modify-write of one file:
+    // they run one at a time.
+    let seedRecordChain: Promise<unknown> = Promise.resolve()
 
     const enqueueMutation = <T>(operation: () => Promise<T>): Promise<T> => {
         const run = mutationChain.catch(() => {}).then(operation)
@@ -149,14 +152,19 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
 
     // The plugin stays in dbWriteSeeded until the record no longer lists it,
     // so a failed write is written again by the next try.
-    const unseedDbWrite = async (pluginName: string) => {
-        if (!deps.dbWriteSeed || !dbWriteSeeded.has(pluginName)) return
-        const record = await deps.dbWriteSeed.read()
-        await deps.dbWriteSeed.write({
-            seededAt: record?.seededAt ?? now(),
-            plugins: (Array.isArray(record?.plugins) ? record.plugins : []).filter(name => name !== pluginName),
+    const unseedDbWrite = (pluginName: string): Promise<void> => {
+        const run = seedRecordChain.catch(() => {}).then(async () => {
+            const seed = deps.dbWriteSeed
+            if (!seed || !dbWriteSeeded.has(pluginName)) return
+            const record = await seed.read()
+            await seed.write({
+                seededAt: record?.seededAt ?? now(),
+                plugins: (Array.isArray(record?.plugins) ? record.plugins : []).filter(name => name !== pluginName),
+            })
+            dbWriteSeeded.delete(pluginName)
         })
-        dbWriteSeeded.delete(pluginName)
+        seedRecordChain = run.catch(() => {})
+        return run
     }
 
     const ensureLoaded = async () => {
@@ -409,7 +417,8 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         state: PluginPermissionPresetState,
     ) => {
         if (permissionDesc !== 'dbWrite') return setPresetLoaded(pluginName, permissionDesc, state)
-        const run = dbWritePresetChain.catch(() => {}).then(async () => {
+        const previous = dbWritePresetChains.get(pluginName) ?? Promise.resolve()
+        const run = previous.catch(() => {}).then(async () => {
             // Allow needs no seed: a plugin with a decision is never seeded.
             if (state !== 'granted') {
                 // Ask or Block must see the seed, or a seed loaded later would
@@ -421,7 +430,11 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
             }
             await setPresetLoaded(pluginName, permissionDesc, state)
         })
-        dbWritePresetChain = run.catch(() => {})
+        const tail = run.catch(() => {})
+        dbWritePresetChains.set(pluginName, tail)
+        void tail.then(() => {
+            if (dbWritePresetChains.get(pluginName) === tail) dbWritePresetChains.delete(pluginName)
+        })
         return run
     }
 
