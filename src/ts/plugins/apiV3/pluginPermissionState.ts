@@ -97,11 +97,16 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
     let dialogChain: Promise<unknown> = Promise.resolve()
     // Plugins whose dbWrite starts at Allow (DbWriteSeedRecord.plugins).
     let dbWriteSeeded = new Set<string>()
-    // The seed is loaded apart from the state file: a record that cannot be
-    // read fails dbWrite decisions only (retried by the next call), never the
-    // other permissions.
+    // The seed is loaded apart from the state file, and its storage requests
+    // stay out of mutationChain: a record that cannot be read, or whose read
+    // or write never answers, holds up only the dbWrite decisions of plugins
+    // without one of their own (a failed load is retried by the next call),
+    // never the other permissions.
     let dbWriteSeedLoaded = !deps.dbWriteSeed
     let dbWriteSeedPromise: Promise<void> | null = null
+    // dbWrite presets, one at a time in call order: withdrawing a plugin from
+    // the seed is a read-modify-write of the record.
+    let dbWritePresetChain: Promise<unknown> = Promise.resolve()
 
     const enqueueMutation = <T>(operation: () => Promise<T>): Promise<T> => {
         const run = mutationChain.catch(() => {}).then(operation)
@@ -133,19 +138,25 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
             record = { seededAt: now(), plugins }
             await seed.write(record)
         }
-        dbWriteSeeded = new Set(Array.isArray(record.plugins) ? record.plugins.filter(name => typeof name === 'string') : [])
-        applyDbWriteSeed(dbWriteSeeded)
-        dbWriteSeedLoaded = true
+        const seeded = new Set(Array.isArray(record.plugins) ? record.plugins.filter(name => typeof name === 'string') : [])
+        await enqueueMutation(async () => {
+            if (dbWriteSeedLoaded) return
+            dbWriteSeeded = seeded
+            applyDbWriteSeed(dbWriteSeeded)
+            dbWriteSeedLoaded = true
+        })
     }
 
+    // The plugin stays in dbWriteSeeded until the record no longer lists it,
+    // so a failed write is written again by the next try.
     const unseedDbWrite = async (pluginName: string) => {
         if (!deps.dbWriteSeed || !dbWriteSeeded.has(pluginName)) return
-        dbWriteSeeded.delete(pluginName)
         const record = await deps.dbWriteSeed.read()
         await deps.dbWriteSeed.write({
             seededAt: record?.seededAt ?? now(),
             plugins: (Array.isArray(record?.plugins) ? record.plugins : []).filter(name => name !== pluginName),
         })
+        dbWriteSeeded.delete(pluginName)
     }
 
     const ensureLoaded = async () => {
@@ -189,13 +200,11 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
 
     // Never call from inside enqueueMutation: it queues a mutation itself.
     const ensureDbWriteSeed = async () => {
-        if (dbWriteSeedLoaded || !deps.dbWriteSeed) return
+        const seed = deps.dbWriteSeed
+        if (dbWriteSeedLoaded || !seed) return
         await ensureLoaded()
         if (!dbWriteSeedPromise) {
-            const seed = deps.dbWriteSeed
-            const seeding = enqueueMutation(async () => {
-                if (!dbWriteSeedLoaded) await loadDbWriteSeed(seed)
-            })
+            const seeding = loadDbWriteSeed(seed)
             dbWriteSeedPromise = seeding
             seeding.catch(() => {
                 if (dbWriteSeedPromise === seeding) dbWriteSeedPromise = null
@@ -343,10 +352,11 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         await persist()
     })
 
-    const listStates = async (pluginName: string) => {
-        // An unreadable seed record leaves the other rows readable; the
-        // dbWrite row then shows what the state file holds.
-        await ensureDbWriteSeed().catch((error) => {
+    const listStates = (pluginName: string) => {
+        // The panel does not wait for the seed record: until it has loaded
+        // (or when it cannot be read), the dbWrite row shows what the state
+        // file holds. Starting the load here retries one that failed.
+        void ensureDbWriteSeed().catch((error) => {
             console.error('[Plugins] dbWrite seed record could not be read:', error)
         })
         return listStatesLoaded(pluginName)
@@ -398,10 +408,21 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         permissionDesc: PluginPermissionDesc,
         state: PluginPermissionPresetState,
     ) => {
-        // A dbWrite choice must see the seed, or a seed loaded later would
-        // put the Allow back over it.
-        if (permissionDesc === 'dbWrite') await ensureDbWriteSeed()
-        return setPresetLoaded(pluginName, permissionDesc, state)
+        if (permissionDesc !== 'dbWrite') return setPresetLoaded(pluginName, permissionDesc, state)
+        const run = dbWritePresetChain.catch(() => {}).then(async () => {
+            // Allow needs no seed: a plugin with a decision is never seeded.
+            if (state !== 'granted') {
+                // Ask or Block must see the seed, or a seed loaded later would
+                // put the Allow back over it. It must also outlast a state file
+                // rewritten without it, so the seeded Allow is withdrawn at its
+                // source first; if that fails, the choice is not applied at all.
+                await ensureDbWriteSeed()
+                await unseedDbWrite(pluginName)
+            }
+            await setPresetLoaded(pluginName, permissionDesc, state)
+        })
+        dbWritePresetChain = run.catch(() => {})
+        return run
     }
 
     const setPresetLoaded = (
@@ -436,12 +457,6 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
             clearPermissionCache(permissionKey, pluginHash)
         }
 
-        // Ask or Block chosen in the panel must outlast a state file rewritten
-        // without it, so the seeded Allow is withdrawn at its source too.
-        if (permissionDesc === 'dbWrite' && state !== 'granted') {
-            await unseedDbWrite(pluginName)
-        }
-
         bumpPermissionRevision(permissionKey)
         await persist()
     })
@@ -466,7 +481,8 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         permissionDesc: PluginPermissionDesc,
         reconfirm: PluginPermissionReconfirm = false,
     ) => {
-        if (!loaded || (permissionDesc === 'dbWrite' && !dbWriteSeedLoaded)) return false
+        if (!loaded) return false
+        if (permissionDesc === 'dbWrite' && !dbWriteSeedLoaded && !hasDbWriteDecision(pluginName)) return false
         const permissionKey = permissionKeyOf(pluginName, permissionDesc)
         if (permissionExplicitDenied.has(permissionKey)) return true
         const requiresReconfirm = requiresReconfirmFor(permissionKey, reconfirm)
@@ -491,7 +507,9 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
             return { granted: false, waited: false }
         }
         await ensureLoaded()
-        if (permissionDesc === 'dbWrite') await ensureDbWriteSeed()
+        // A plugin with its own dbWrite decision (Allow or Block) answers from
+        // the state file; only one without it waits for the seed record.
+        if (permissionDesc === 'dbWrite' && !hasDbWriteDecision(pluginName)) await ensureDbWriteSeed()
         const permissionKey = permissionKeyOf(pluginName, permissionDesc)
         const computeRequiresReconfirm = () => requiresReconfirmFor(permissionKey, reconfirm)
 

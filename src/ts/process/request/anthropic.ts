@@ -992,7 +992,7 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                                     currentToolBlock = null
                                     streamStopReason = null
                                     streamContentBlocks = []
-                                    reader.cancel()
+                                    void reader.cancel().catch(() => {})
                                     const res = await fetchNative(replacerURL, {
                                         logCategory: 'llm',
                                         logSource: 'sub',

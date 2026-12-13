@@ -3303,15 +3303,19 @@ async function assertBackupDatabaseDecodable(raw) {
 // ─── Shared backup import logic ─────────────────────────────────────────────
 // Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
 async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
-    try {
-        return await withComfyWorldReplacementGate(() => importBackupFromSourceUnlocked(
-            dataSource,
-            { maxBytes, totalBytes, onProgress },
-        ));
-    } finally {
-        // However the import ended, the pre-import snapshot rotates normally again.
-        preImportSnapshotKey = null;
-    }
+    return await withComfyWorldReplacementGate(async () => {
+        try {
+            return await importBackupFromSourceUnlocked(
+                dataSource,
+                { maxBytes, totalBytes, onProgress },
+            );
+        } finally {
+            // However the import ended, the pre-import snapshot rotates normally
+            // again. Cleared only here: an import that never got through the
+            // gate must not end another import's exemption.
+            preImportSnapshotKey = null;
+        }
+    });
 }
 
 async function importBackupFromSourceUnlocked(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
@@ -8698,18 +8702,23 @@ app.get('/api/inlays/references', async (req, res, next) => {
                 }
                 if (!counted && meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
                     // Counted by an older scanner that missed swipes and script
-                    // variables: count again from the payload, once. An
-                    // unreadable payload keeps its old counts, which cover
-                    // every message text but no swipes or variables.
+                    // variables: count again from the payload, once. Fail closed
+                    // like the rows with cold chats: the old counts cannot vouch
+                    // for the inlays kept in swipes or variables.
+                    const rowId = archiveRowId(meta.chaId, meta.archivedAt);
+                    let decoded;
                     try {
-                        const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
-                        if (decoded) {
-                            refs = Object.create(null);
-                            addInlayRefCounts(refs, decoded.payload.character.chats);
-                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
-                        }
+                        decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
                     } catch (err) {
-                        logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${err?.message || err}`);
+                        throw new Error(`archive payload unreadable: ${rowId}: ${err?.message || err}`);
+                    }
+                    if (!decoded) throw new Error(`archive payload missing: ${rowId}`);
+                    refs = Object.create(null);
+                    addInlayRefCounts(refs, decoded.payload.character.chats);
+                    try {
+                        kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                    } catch (err) {
+                        logger.warn(`[Inlay] archive ${rowId} index could not be updated: ${err?.message || err}`);
                     }
                 }
                 for (const [id, count] of Object.entries(refs)) {

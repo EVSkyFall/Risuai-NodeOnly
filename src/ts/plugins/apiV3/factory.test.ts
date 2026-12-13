@@ -92,28 +92,12 @@ describe('guestDocument', () => {
     })
 })
 
-// upstream 25d96dcd, run against the fork's bridge (first <script> in <head>).
-test('a guest can detect optional root methods without breaking available methods', async () => {
-    const methods = {
-        _getPropertiesForInitialization: () => ({ list: ['version'], version: '3' }),
-        _getAliases: () => ({}),
-        available: () => 'called',
-        notAMethod: 'value',
-    }
+// Runs the fork's bridge (first <script> in <head>) for `methods`, with plugin
+// code that sets window.result and calls window.finish(); returns the result.
+async function runGuest(methods: Record<string, unknown>, pluginCode: string) {
     const iframe = document.createElement('iframe')
     const host = new SandboxHost(methods)
-    const unload = host.run(iframe, `
-        window.result = {
-            available: typeof window.risuai.available,
-            optional: typeof window.risuai.optional,
-            inherited: typeof window.risuai.toString,
-            notAMethod: typeof window.risuai.notAMethod,
-            thenable: typeof window.risuai.then,
-            value: await window.risuai.available(),
-            version: window.risuai.version,
-        };
-        window.finish();
-    `)
+    const unload = host.run(iframe, pluginCode)
     try {
         const script = new DOMParser().parseFromString(iframe.srcdoc, 'text/html').querySelector('script')?.textContent
         expect(script).toContain(GUEST_BRIDGE_SCRIPT)
@@ -125,28 +109,72 @@ test('a guest can detect optional root methods without breaking available method
                 queueMicrotask(() => { for (const callback of callbacks) void callback({ source: parent, data, ports: [] }) })
             },
         }
-        const guest = {
+        // The iframe's window is its global object: the bridge reads `risuai` bare.
+        const guest: Record<string, any> = {
             parent,
             addEventListener: (type: string, callback: (event: unknown) => Promise<void>) => { if (type === 'message') callbacks.push(callback) },
             postMessage: () => {},
             result: undefined,
             finish: () => {},
-        }
-        const finished = new Promise<void>(resolve => { guest.finish = resolve })
-        runInNewContext(script!, {
-            window: guest, document: { querySelector: () => null },
+            document: { querySelector: () => null },
             console: { log: () => {}, error: () => {}, warn: () => {} },
             MessagePort, MessageChannel, ImageBitmap, ReadableStream, AbortController, AbortSignal,
             queueMicrotask, setTimeout, clearTimeout,
-        })
+        }
+        guest.window = guest
+        const finished = new Promise<void>(resolve => { guest.finish = resolve })
+        runInNewContext(script!, guest)
         await finished
-        expect(guest.result).toEqual({
-            available: 'function', optional: 'undefined', inherited: 'undefined', notAMethod: 'undefined',
-            thenable: 'undefined', value: 'called', version: '3',
-        })
+        return guest.result
     } finally {
         unload()
     }
+}
+
+// upstream 25d96dcd, run against the fork's bridge (first <script> in <head>).
+test('a guest can detect optional root methods without breaking available methods', async () => {
+    const methods = {
+        _getPropertiesForInitialization: () => ({ list: ['version'], version: '3' }),
+        _getAliases: () => ({}),
+        available: () => 'called',
+        notAMethod: 'value',
+    }
+    expect(await runGuest(methods, `
+        window.result = {
+            available: typeof window.risuai.available,
+            optional: typeof window.risuai.optional,
+            inherited: typeof window.risuai.toString,
+            notAMethod: typeof window.risuai.notAMethod,
+            thenable: typeof window.risuai.then,
+            value: await window.risuai.available(),
+            version: window.risuai.version,
+        };
+        window.finish();
+    `)).toEqual({
+        available: 'function', optional: 'undefined', inherited: 'undefined', notAMethod: 'undefined',
+        thenable: 'undefined', value: 'called', version: '3',
+    })
+})
+
+test('an alias name, which is not a root method, still resolves through the guest proxy', async () => {
+    const methods = {
+        _getPropertiesForInitialization: () => ({ list: [] }),
+        _getAliases: () => ({ pluginStorage: { getItem: '_getPluginStorageItem', missing: '_notARootMethod' } }),
+        _getPluginStorageItem: () => 'stored',
+    }
+    expect(await runGuest(methods, `
+        try {
+            window.result = {
+                alias: typeof window.risuai.pluginStorage,
+                getItem: typeof window.risuai.pluginStorage.getItem,
+                value: await window.risuai.pluginStorage.getItem('key'),
+                missing: typeof window.risuai.pluginStorage.missing,
+            };
+        } catch (error) {
+            window.result = { error: String(error) };
+        }
+        window.finish();
+    `)).toEqual({ alias: 'object', getItem: 'function', value: 'stored', missing: 'undefined' })
 })
 
 test('the guest document lists exactly the API object\'s functions', () => {

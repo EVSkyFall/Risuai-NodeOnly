@@ -6,7 +6,7 @@ import { get } from "svelte/store";
 import streamSaver from 'streamsaver';
 import { setDatabase, type Database, defaultSdDataFunc, getDatabase, appVer, nodeOnlyVer, getCurrentCharacter, loadTogglesFromChat, saveCurrentPreset, initUnitSnapshotsAtBoot } from "./storage/database.svelte";
 import { checkRisuUpdate } from "./update";
-import { MobileGUI, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, selIdState, ReloadGUIPointer, bodyIntercepterStore, claimLoadingOverlay, chatDeselected } from "./stores.svelte";
+import { MobileGUI, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, selIdState, ReloadGUIPointer, bodyIntercepterStore, claimLoadingOverlay, chatDeselected, alertStore } from "./stores.svelte";
 import { recordDbTransferSize } from "./transferSize";
 import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } from "./storage/saveMetrics";
 import { loadPlugins } from "./plugins/plugins.svelte";
@@ -1669,8 +1669,9 @@ export async function saveDb() {
         saveErrorClock = setTimeout(() => {
             saveErrorClock = null
             if (saveFailingSince === null) return
-            // The dialog would replace the password prompt: look again later.
-            if (forageStorage.realStorage?.isWaitingForPassword?.()) {
+            // The dialog would replace the password prompt, or another dialog
+            // the user has not answered yet: look again later.
+            if (forageStorage.realStorage?.isWaitingForPassword?.() || get(alertStore).type !== 'none') {
                 armSaveErrorClock(SAVE_ERROR_DIALOG_AFTER_MS)
                 return
             }
@@ -1730,8 +1731,11 @@ export async function saveDb() {
                 retry = true
                 lastSaveError = error
                 if (saveFailingSince === null) {
-                    saveFailingSince = startedAt
-                    armSaveErrorClock(SAVE_ERROR_DIALOG_AFTER_MS - (performance.now() - startedAt))
+                    // A wait at the password prompt or in the authentication
+                    // during this attempt does not count toward the clock.
+                    const authReadyAt = forageStorage.realStorage?.authReadyAt?.() ?? null
+                    saveFailingSince = authReadyAt !== null && authReadyAt > startedAt ? authReadyAt : startedAt
+                    armSaveErrorClock(SAVE_ERROR_DIALOG_AFTER_MS - (performance.now() - saveFailingSince))
                 }
                 // A request with no answer counts toward the clock only.
                 if (!isRequestTimeout(error)) savetrys += 1

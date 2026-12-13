@@ -1,6 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import fs from 'node:fs'
 import ts from 'typescript'
+import { get, writable } from 'svelte/store'
 import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds } from './storage/rebaseMerge'
 import { newSaveTiming } from './storage/saveMetrics'
 import { isRequestTimeout } from './storage/requestErrors'
@@ -28,6 +29,7 @@ function saveFailureScope() {
 function run(code: string, deps: Record<string, any>) {
     deps = { newSaveTiming, recordSaveSample: vi.fn(), recordDbTransferSize: vi.fn(), isRequestTimeout,
         SAVE_ERROR_DIALOG_AFTER_MS: 10 * 60 * 1000, forageStorage: { realStorage: null },
+        get, alertStore: writable({ type: 'none', msg: '' }),
         mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds,
         supportsPatchSync: false, generatingCharacters: () => new Map(), abortGenerationsAndWait: async () => {},
         normalizeJSON: (x: any) => x, convertStubsToPlaceholders: (x: any) => x,
@@ -93,6 +95,79 @@ test('timeouts feed only the ten-minute clock, which never shows the dialog over
         await api.triggerSave()
         await vi.advanceTimersByTimeAsync(60 * 60_000)
         expect(alert).toHaveBeenCalledTimes(1)
+    } finally {
+        vi.useRealTimers()
+    }
+})
+
+// triggerSave alone, failing with no answer unless told otherwise.
+function failingSaveLoop(deps: Record<string, any>) {
+    return run(`
+        let changed = false, saveInFlight = null, savetrys = 0, saveRetryDelay = 500;
+        const saving = { state: false };
+        const changeTracker = { chat: [], character: [] };
+        ${saveFailureScope()}
+        ${extract('triggerSave')}
+        return { triggerSave };
+    `, { takeTrackedChanges: () => ({ chat: [['c','x']] }), hasTrackedChanges: x => x.chat.length > 0,
+        requeueTrackedChanges: vi.fn(), sleep: async () => {}, console: { error: vi.fn() }, ...deps })
+}
+const noAnswerError = () => Object.assign(new Error('no answer'), { name: 'TimeoutError' })
+
+test('time spent at the password prompt before a failing request does not count toward the ten-minute clock', async () => {
+    vi.useFakeTimers()
+    try {
+        let authReadyAt: number | null = null
+        let failAttempt!: (error: unknown) => void
+        const alert = vi.fn()
+        const noAnswer = noAnswerError()
+        const persist = vi.fn(() => new Promise((_resolve, reject) => { failAttempt = reject }))
+        const api = failingSaveLoop({ persistTrackedChanges: persist, alertError: alert,
+            forageStorage: { realStorage: { isWaitingForPassword: () => false, authReadyAt: () => authReadyAt } } })
+
+        const attempt = api.triggerSave()
+        // Eleven minutes at the password prompt, then its request runs out of time.
+        await vi.advanceTimersByTimeAsync(11 * 60_000)
+        authReadyAt = performance.now()
+        await vi.advanceTimersByTimeAsync(2 * 60_000)
+        failAttempt(noAnswer)
+        await attempt
+        await vi.advanceTimersByTimeAsync(0)
+        expect(alert).not.toHaveBeenCalled()
+
+        // Saves keep failing: the dialog comes ten minutes after the prompt closed.
+        persist.mockRejectedValue(noAnswer)
+        await api.triggerSave()
+        await vi.advanceTimersByTimeAsync(8 * 60_000 - 1000)
+        expect(alert).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(2000)
+        expect(alert).toHaveBeenCalledTimes(1)
+        expect(alert).toHaveBeenCalledWith(noAnswer)
+    } finally {
+        vi.useRealTimers()
+    }
+})
+
+test('the ten-minute clock never replaces another open dialog, and shows the error once it is answered', async () => {
+    vi.useFakeTimers()
+    try {
+        const alertStore = writable<{ type: string, msg: string }>({ type: 'none', msg: '' })
+        const alert = vi.fn()
+        const noAnswer = noAnswerError()
+        const api = failingSaveLoop({ persistTrackedChanges: vi.fn().mockRejectedValue(noAnswer), alertError: alert, alertStore })
+        await api.triggerSave()
+        // A plugin's dbWrite question (alertConfirm) is waiting for the user.
+        alertStore.set({ type: 'ask', msg: 'allow?' })
+        await vi.advanceTimersByTimeAsync(10 * 60_000)
+        expect(alert).not.toHaveBeenCalled()
+        expect(get(alertStore)).toEqual({ type: 'ask', msg: 'allow?' })
+        await vi.advanceTimersByTimeAsync(30 * 60_000)
+        expect(alert).not.toHaveBeenCalled()
+
+        alertStore.set({ type: 'none', msg: '' })
+        await vi.advanceTimersByTimeAsync(10 * 60_000)
+        expect(alert).toHaveBeenCalledTimes(1)
+        expect(alert).toHaveBeenCalledWith(noAnswer)
     } finally {
         vi.useRealTimers()
     }

@@ -123,8 +123,8 @@ function withBodyIdleTimeout(
             abort()
             return reader.cancel(reason)
         },
-    // Pulled only while the caller reads: a body nobody reads (a chat save
-    // answered 200) is not watched.
+    // Pulled only while the caller reads: a body nobody reads (an answer
+    // authFetch sends again, such as a 503) is not watched.
     }, { highWaterMark: 0 })
     return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
 }
@@ -443,7 +443,23 @@ export class NodeStorage{
         if (!forceRefresh && this.cachedJwt && this.cachedJwt.expiresAt > Date.now()) {
             return this.cachedJwt.token
         }
-        return this._refreshToken()
+        try {
+            return await this._refreshToken()
+        } finally {
+            this.authWaitEndedAt = performance.now()
+        }
+    }
+
+    private authWaitEndedAt: number | null = null
+
+    /**
+     * When the shared authentication last finished a wait (a password prompt,
+     * a login, a token refresh), as performance.now(); null before the first.
+     * The save-error clock does not count that wait. Requests that found the
+     * authentication ready leave it as it is.
+     */
+    authReadyAt(): number | null {
+        return this.authWaitEndedAt
     }
 
     private cacheToken(token: string) {
@@ -888,12 +904,15 @@ export class NodeStorage{
 
     private authPending: Promise<void> | null = null
     private async checkAuth(initializeSession = true) {
-        const needsAuth = !this.authChecked
-        if (needsAuth) {
+        if (this.authChecked) return
+        try {
             this.authPending ??= this.runAuthCheck().finally(() => { this.authPending = null })
             await this.authPending
+            if (initializeSession && this.cachedJwt) await this.initSession(this.cachedJwt.token)
+        } finally {
+            // Also when it failed (a wrong password after a long prompt).
+            this.authWaitEndedAt = performance.now()
         }
-        if (needsAuth && initializeSession && this.cachedJwt) await this.initSession(this.cachedJwt.token)
     }
     private async runAuthCheck() {
         const initializeSession = false
@@ -916,7 +935,11 @@ export class NodeStorage{
                     // and the server refuses a second one ("already set"):
                     // ask before sending it again.
                     const state = await this.testAuth()
-                    return state?.status === 'unset' ? null : { settled: true }
+                    if (state?.status === 'unset') return null
+                    if (state?.status === 'success' || state?.status === 'incorrect') return { settled: true }
+                    // Neither says whether a password exists: fail this
+                    // attempt, and the save loop tries again later.
+                    throw new Error(`test_auth gave an unexpected answer while setting the node password: ${JSON.stringify({ status: state?.status, error: state?.error })}`)
                 })
 
                 if(!passwordSet){
@@ -955,6 +978,8 @@ export class NodeStorage{
 
     async patchItem(key: string, patchData: { patch: any[], expectedHash: string }): Promise<PatchItemResult> {
         const body = JSON.stringify(patchData)
+        // The deadline is sized by body.length * 3, an upper bound on its UTF-8
+        // bytes, so a large patch is not encoded a second time just for that.
         const da = await this.authFetchForSave('/api/patch', {
             method: "POST",
             body,
@@ -962,7 +987,7 @@ export class NodeStorage{
                 'content-type': 'application/json',
                 'file-path': Buffer.from(key, 'utf-8').toString('hex')
             }
-        }, new TextEncoder().encode(body).byteLength)
+        }, body.length * 3)
 
         if (da.status === 409) {
             const data = await da.json()
@@ -1549,8 +1574,14 @@ export class NodeStorage{
         const da = options?.saveDeadline
             ? await this.authFetchForSave(url, { headers }, 0)
             : await this.authFetch(url, { headers })
-        if (da.status === 404) return null
-        if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
+        if (da.status < 200 || da.status >= 300) {
+            // A save request's answer starts the deadlines over once its body
+            // has arrived (see authFetchForSave), so a body this does not use
+            // is still read to its end; one that stops arriving is no answer.
+            if (options?.saveDeadline) await da.arrayBuffer()
+            if (da.status === 404) return null
+            throw new Error(`fetchChatContent error: ${da.status}`)
+        }
         const revision = da.headers.get('x-chat-rev')
         if (da.status === 204) return { notModified: true, revision }
         const deltaHeader = da.headers.get('x-chat-delta-base')

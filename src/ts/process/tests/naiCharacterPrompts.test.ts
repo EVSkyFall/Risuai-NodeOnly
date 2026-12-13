@@ -123,6 +123,12 @@ describe("normalizeNAICharacterList", () => {
         expect(normalizeNAICharacterList({ "1.5": { prompt: "x" }, "01": { prompt: "y" } })).toEqual([]);
     });
 
+    it("reads a plain string entry as that character's prompt, in a list or a table with holes", () => {
+        // { "1girl", "1boy" } and { "1girl", nil, { prompt = "c" } } arrive like this
+        expect(normalizeNAICharacterList(["1girl", "1boy"])).toEqual([{ prompt: "1girl" }, { prompt: "1boy" }]);
+        expect(normalizeNAICharacterList({ "1": "1girl", "3": { prompt: "c" }, foo: "bar" })).toEqual([{ prompt: "1girl" }, { prompt: "c" }]);
+    });
+
     it("returns null for values that are not tables", () => {
         expect(normalizeNAICharacterList("abc")).toBeNull();
         expect(normalizeNAICharacterList(5)).toBeNull();
@@ -139,15 +145,15 @@ describe("naiCharactersToIllustrationPrompt", () => {
 
     it("maps prompts onto the nai-v4-characters layout with parallel string fields", () => {
         expect(naiCharactersToIllustrationPrompt("(base)", "lowres",
-            characters('[{"prompt":"(smile), artist \\\\(name\\\\)","negative":"blurry"},{"prompt":"1boy"},null,{"prompt":5}]'),
+            characters('[{"prompt":"(smile), artist \\\\(name\\\\)","negative":"blurry"},{"prompt":"1boy"},"1girl (wink)",null,{"prompt":5}]'),
         )).toEqual({
             schemaVersion: 1,
             layout: "nai-v4-characters",
             basePositive: "(base)",
             baseNegative: "lowres",
-            characterPositives: ["{smile}, artist (name)", "1boy", "", ""],
-            characterNegatives: ["blurry", "", "", ""],
-            characterCenters: [null, null, null, null],
+            characterPositives: ["{smile}, artist (name)", "1boy", "1girl {wink}", "", ""],
+            characterNegatives: ["blurry", "", "", "", ""],
+            characterCenters: [null, null, null, null, null],
         });
     });
 

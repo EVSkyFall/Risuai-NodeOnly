@@ -233,32 +233,69 @@ test('S6: a row from before cold-chat tracking is read once, recorded, and then 
     expect(decode).toHaveBeenCalledOnce()
 })
 
-test('S6: a row without cold chats counted by the old scanner is counted again once; an unreadable payload keeps its old counts', async () => {
-    const rows = new Map<string, any>([['archive-meta/c/1', { chaId: 'c', archivedAt: 1, coldStorageKeys: [], inlayRefs: { 'only-text': 1 } }]])
+test.each(['throws', 'missing'])('S6: a row without cold chats counted by the old scanner fails the scan while its payload is unreadable (%s), then is counted again once', async kind => {
+    const oldRow = { chaId: 'c', archivedAt: 1, coldStorageKeys: [], inlayRefs: { 'only-text': 1 } }
+    const rows = new Map<string, any>([['archive-meta/c/1', structuredClone(oldRow)]])
     let unreadable = true
     const decode = vi.fn(async () => {
-        if (unreadable) throw new Error('payload damaged')
-        return { payload: { character: { chats: [{ message: [{ data: '{{inlay::only-text}}', swipes: ['{{inlay::in-swipe}}'] }] }] } } }
+        if (unreadable) {
+            if (kind === 'throws') throw new Error('payload damaged')
+            return null
+        }
+        return { payload: { character: { chats: [{ scriptstate: { $v: '{{inlay::in-var}}' }, message: [{ data: '{{inlay::only-text}}', swipes: ['{{inlay::in-swipe}}'] }] }] } } }
     })
-    const log = logger()
     const h = inlayHarness(() => null, {
         checkAuth: async () => true, queueStorageOperation: fn => fn(), ensureChatStore: async () => {}, fullChatStore: new Map(),
-        listArchiveMetas: () => Array.from(rows.values()), archiveRowId, logger: log, decodeArchivePayload: decode,
+        listArchiveMetas: () => Array.from(rows.values()), archiveRowId, logger: logger(), decodeArchivePayload: decode,
         archiveMetaKey, kvSet: (key: string, value: Buffer) => rows.set(key, JSON.parse(value.toString())),
     })
     const scan = scanRoute(h)
-    const kept = await scan()
-    expect(kept.status).toBe(200)
-    expect(kept.body.refCounts).toEqual({ 'only-text': 1 })
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('kept its old inlay counts'))
-    expect(rows.get('archive-meta/c/1').inlayRefsVersion).toBeUndefined()
+    // Its old counts cover no swipes or variables, so they cannot vouch for the row.
+    const failed = await scan()
+    expect(failed.status).toBe(500)
+    expect(failed.body.error).toContain('c/1')
+    expect(failed.body.refCounts).toBeUndefined()
+    expect(rows.get('archive-meta/c/1')).toEqual(oldRow)
 
     unreadable = false
-    expect((await scan()).body.refCounts).toEqual({ 'only-text': 1, 'in-swipe': 1 })
+    const counted = await scan()
+    expect(counted.status).toBe(200)
+    expect(counted.body.refCounts).toEqual({ 'only-text': 1, 'in-swipe': 1, 'in-var': 1 })
     expect(rows.get('archive-meta/c/1')).toMatchObject({ coldStorageKeys: [], inlayRefsVersion: INLAY_REFS_VERSION })
     expect(decode).toHaveBeenCalledTimes(2)
     await scan()
     expect(decode).toHaveBeenCalledTimes(2)
+})
+
+test('a backup import that cannot enter the gate leaves the running import\'s pre-import snapshot exempt from trimming', async () => {
+    let finishA!: () => void
+    let enter = 0
+    const h = harness({
+        preImportSnapshotKey: null,
+        // The second import is refused at the gate, before it runs.
+        withComfyWorldReplacementGate: (action: () => Promise<unknown>) => ++enter === 1 ? action() : Promise.reject(new Error('gate refused')),
+        importBackupFromSourceUnlocked: async (source: string) => {
+            if (source === 'fails') throw new Error('import failed')
+            h.ctx.preImportSnapshotKey = `snapshot-${source}`
+            if (source === 'A') await new Promise<void>(resolve => { finishA = resolve })
+            return { ok: source }
+        },
+    }, ['importBackupFromSource'])
+    const importA = h.fn('importBackupFromSource')('A')
+    await vi.waitFor(() => expect(h.ctx.preImportSnapshotKey).toBe('snapshot-A'))
+
+    await expect(h.fn('importBackupFromSource')('B')).rejects.toThrow('gate refused')
+    expect(h.ctx.preImportSnapshotKey).toBe('snapshot-A')
+
+    finishA()
+    await expect(importA).resolves.toEqual({ ok: 'A' })
+    expect(h.ctx.preImportSnapshotKey).toBeNull()
+
+    // However a gated import ends, its own exemption ends with it.
+    enter = 0
+    h.ctx.preImportSnapshotKey = 'left-over'
+    await expect(h.fn('importBackupFromSource')('fails')).rejects.toThrow('import failed')
+    expect(h.ctx.preImportSnapshotKey).toBeNull()
 })
 
 

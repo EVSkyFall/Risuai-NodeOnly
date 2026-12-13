@@ -146,6 +146,18 @@ describe('save request deadlines (#114)', () => {
         expect((fetchMock.mock.calls[1][1] as RequestInit).signal).toBeUndefined()
     })
 
+    test('a patch is not encoded a second time to size its deadline, which allows three bytes a character', async () => {
+        const encode = vi.spyOn(TextEncoder.prototype, 'encode')
+        const patchData = { patch: [{ op: 'add', path: '/x', value: 'a'.repeat(1024 * 1024) }], expectedHash: 'h' }
+        const limit = saveResponseDeadlineMs(JSON.stringify(patchData).length * 3)
+        const state = track(setUpStorage(silentFetch()).patchItem('database/database.bin', patchData))
+        await vi.advanceTimersByTimeAsync(limit - 1000)
+        expect(state.settled).toBe(false)
+        await vi.advanceTimersByTimeAsync(2000)
+        expect((state.error as Error).name).toBe('TimeoutError')
+        expect(encode).not.toHaveBeenCalled()
+    })
+
     test('an answer that arrives in time is read as usual', async () => {
         const fetchMock = vi.fn(async () => new Response(JSON.stringify({ success: true, etag: 'next' }), { status: 200 }))
         const storage = setUpStorage(fetchMock)
@@ -201,7 +213,83 @@ describe('save deadlines escalate and always lead to another try (fork)', () => 
             expect(state.settled).toBe(true)
             expect((state.error as Error).name).toBe('TimeoutError')
         })
+
+        test(`a ${status} answer whose body stalls while the auth check reads it counts as one no-answer`, async () => {
+            const fetchMock = stalledBodyFetch({}, status)
+            const storage = setUpStorage(fetchMock)
+            const first = track(patch(storage))
+            await vi.advanceTimersByTimeAsync(IDLE_MS + 1000)
+            expect((first.error as Error).name).toBe('TimeoutError')
+            // The next request gets twice the time, not four times.
+            fetchMock.mockImplementation(() => new Promise<Response>(() => {}))
+            const second = track(patch(storage))
+            await vi.advanceTimersByTimeAsync(2 * BASE_MS - 1000)
+            expect(second.settled).toBe(false)
+            await vi.advanceTimersByTimeAsync(2000)
+            expect((second.error as Error).name).toBe('TimeoutError')
+        })
     }
+
+    test('a stalled error body on the request sent again after an auth retry counts as one no-answer', async () => {
+        const token = `synthetic.${Buffer.from(JSON.stringify({ iat: 100, exp: 100000 })).toString('base64url')}.synthetic`
+        vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+            if (url === '/api/test_auth') return new Response(JSON.stringify({ status: 'success', token }))
+            if (url === '/api/session') return new Response(JSON.stringify({ ok: true }))
+            throw new Error(`Unexpected URL: ${url}`)
+        }))
+        try {
+            const stalled = stalledBodyFetch({}, 400)
+            const fetchMock = vi.fn(async (input: any, init: RequestInit) => fetchMock.mock.calls.length === 1
+                ? new Response(JSON.stringify({ error: 'Token Expired' }), { status: 401 })
+                : stalled(input, init))
+            const storage = setUpStorage(fetchMock)
+            const first = track(patch(storage))
+            await vi.advanceTimersByTimeAsync(IDLE_MS + 1000)
+            expect(fetchMock).toHaveBeenCalledTimes(2)
+            expect((first.error as Error).name).toBe('TimeoutError')
+            fetchMock.mockImplementation(() => new Promise<Response>(() => {}))
+            const second = track(patch(storage))
+            await vi.advanceTimersByTimeAsync(2 * BASE_MS - 1000)
+            expect(second.settled).toBe(false)
+            await vi.advanceTimersByTimeAsync(2000)
+            expect((second.error as Error).name).toBe('TimeoutError')
+        } finally {
+            vi.unstubAllGlobals()
+        }
+    })
+
+    const chatAnswers: [string, (s: any) => Promise<unknown>, () => Response][] = [
+        ['a chat read answered 500', (s) => expect(s.fetchChatContentDelta('c', 0, 'chat', null, null, { saveDeadline: true })).rejects.toThrow('fetchChatContent error: 500'),
+            () => new Response(JSON.stringify({ error: 'busy' }), { status: 500 })],
+        ['a chat read answered 404', (s) => expect(s.fetchChatContentDelta('c', 0, 'chat', null, null, { saveDeadline: true })).resolves.toBeNull(),
+            () => new Response(JSON.stringify({ error: 'not found' }), { status: 404 })],
+        ['a chat save answered 200', (s) => expect(s.saveChatContentDelta('c', 0, 'chat', { message: [] }, null)).resolves.toBe('ok'),
+            () => new Response(JSON.stringify({ success: true }), { status: 200 })],
+    ]
+    for (const [name, request, answer] of chatAnswers) {
+        test(`${name} after three no-answers starts the deadlines over, whether or not its body is used`, async () => {
+            const fetchMock = vi.fn((_input: any, _init: RequestInit) => new Promise<Response>(() => {}))
+            const storage = setUpStorage(fetchMock)
+            for (const limit of [BASE_MS, 2 * BASE_MS, 4 * BASE_MS]) {
+                const state = track(patch(storage))
+                await vi.advanceTimersByTimeAsync(limit + 1000)
+                expect((state.error as Error).name).toBe('TimeoutError')
+            }
+            fetchMock.mockImplementationOnce(async () => answer())
+            await request(storage)
+            const state = track(patch(storage))
+            await vi.advanceTimersByTimeAsync(BASE_MS + 1000)
+            expect((state.error as Error | undefined)?.name).toBe('TimeoutError')
+        })
+    }
+
+    test('a chat read answered 404 whose body stalls is still no answer', async () => {
+        const state = track(setUpStorage(stalledBodyFetch({}, 404)).fetchChatContentDelta('c', 0, 'chat', null, null, { saveDeadline: true }))
+        await vi.advanceTimersByTimeAsync(IDLE_MS - 1000)
+        expect(state.settled).toBe(false)
+        await vi.advanceTimersByTimeAsync(2000)
+        expect((state.error as Error | undefined)?.name).toBe('TimeoutError')
+    })
 
     test('an upload slower than the first deadline allows completes on a later try', async () => {
         // The link needs 1.5 times the first deadline to take the request.
@@ -308,6 +396,99 @@ describe('the shared authentication before a save (fork)', () => {
         expect(state.settled).toBe(false)
         await vi.advanceTimersByTimeAsync(2000)
         expect((state.error as Error).name).toBe('TimeoutError')
+    })
+
+    test.each([
+        ['succeeds', json({ status: 'success', token })],
+        ['fails', json({ error: 'wrong password' }, 401)],
+    ])('reports when a wait at the password prompt ended, whether the login %s; a request that did not wait leaves it', async (outcome, login) => {
+        let enter!: (value: string) => void
+        vi.mocked(alertInput).mockImplementation(() => new Promise<string>((resolve) => { enter = resolve }))
+        vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+            if (url === '/api/test_auth') return json({ status: 'incorrect' })
+            if (url === '/api/crypto') return new Response('digest')
+            if (url === '/api/login') return login.clone()
+            if (url === '/api/session') return json({ ok: true })
+            throw new Error(`Unexpected URL: ${url}`)
+        }))
+        const storage = unauthenticated(vi.fn(async () => new Response(JSON.stringify({ success: true, etag: 'next' }), { status: 200 })))
+        const save = () => storage.patchItem('database/database.bin', { patch: [], expectedHash: 'h' })
+        expect(storage.authReadyAt()).toBeNull()
+
+        const promptOpened = performance.now()
+        const state = track(save())
+        await vi.advanceTimersByTimeAsync(11 * 60_000)
+        expect(storage.authReadyAt()).toBeNull()
+        enter('password')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(state.settled).toBe(true)
+        expect(state.error === undefined).toBe(outcome === 'succeeds')
+        const readyAt = storage.authReadyAt()
+        expect(readyAt).toBeGreaterThanOrEqual(promptOpened + 11 * 60_000)
+
+        if (outcome === 'succeeds') {
+            await vi.advanceTimersByTimeAsync(60_000)
+            await save()
+            expect(storage.authReadyAt()).toBe(readyAt)
+        }
+    })
+
+    test.each([
+        ['success', { status: 'success', token }, 1],
+        ['incorrect', { status: 'incorrect' }, 1],
+        ['unset', { status: 'unset' }, 2],
+    ] as const)('after a set_password that got no answer, test_auth answering %s decides whether it is sent again', async (_name, answer, sends) => {
+        vi.mocked(alertInput).mockResolvedValue('new password')
+        let testAuthCalls = 0
+        let setCalls = 0
+        vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+            if (url === '/api/test_auth') return Promise.resolve(json(++testAuthCalls === 1 ? { status: 'unset' } : answer))
+            if (url === '/api/crypto') return Promise.resolve(new Response('digest'))
+            if (url === '/api/set_password') {
+                if (++setCalls === 1) return new Promise<Response>((_resolve, reject) => {
+                    init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+                })
+                return Promise.resolve(json({ status: 'success' }))
+            }
+            if (url === '/api/login') return Promise.resolve(json({ status: 'success', token }))
+            if (url === '/api/session') return Promise.resolve(json({ ok: true }))
+            throw new Error(`Unexpected URL: ${url}`)
+        }))
+        const storage = unauthenticated(vi.fn(async () => new Response(JSON.stringify({ success: true, etag: 'next' }), { status: 200 })))
+        const state = track(storage.patchItem('database/database.bin', { patch: [], expectedHash: 'h' }))
+        await vi.advanceTimersByTimeAsync(60_000 + 1000)
+        expect(state.settled).toBe(true)
+        expect(state.error).toBeUndefined()
+        expect(setCalls).toBe(sends)
+    })
+
+    test.each([
+        ['no status', {}, '{}'],
+        ['an error', { error: 'storage busy' }, 'storage busy'],
+    ])('after a set_password that got no answer, a test_auth answer with %s fails the attempt instead of logging in', async (_name, answer, named) => {
+        vi.mocked(alertInput).mockResolvedValue('new password')
+        const calls: string[] = []
+        let testAuthCalls = 0
+        vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+            calls.push(url)
+            if (url === '/api/test_auth') return Promise.resolve(json(++testAuthCalls === 1 ? { status: 'unset' } : answer))
+            if (url === '/api/crypto') return Promise.resolve(new Response('digest'))
+            if (url === '/api/set_password') return new Promise<Response>((_resolve, reject) => {
+                init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+            })
+            if (url === '/api/login') return Promise.resolve(json({ status: 'success', token }))
+            if (url === '/api/session') return Promise.resolve(json({ ok: true }))
+            throw new Error(`Unexpected URL: ${url}`)
+        }))
+        const storageFetch = vi.fn(async () => new Response(JSON.stringify({ success: true, etag: 'next' }), { status: 200 }))
+        const storage = unauthenticated(storageFetch)
+        const state = track(storage.patchItem('database/database.bin', { patch: [], expectedHash: 'h' }))
+        await vi.advanceTimersByTimeAsync(60_000 + 1000)
+        expect(state.settled).toBe(true)
+        expect((state.error as Error | undefined)?.message).toContain('unexpected answer')
+        expect((state.error as Error).message).toContain(named)
+        expect(calls).toEqual(['/api/test_auth', '/api/crypto', '/api/set_password', '/api/test_auth'])
+        expect(storageFetch).not.toHaveBeenCalled()
     })
 
     test('a test_auth that never answers is sent again with twice the time, and the save then goes through', async () => {

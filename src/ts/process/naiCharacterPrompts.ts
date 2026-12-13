@@ -40,11 +40,16 @@ export const naiEmphasis = (s:string) => s
 
 const isIntegerKey = (key:string) => String(Number(key)) === key && Number.isInteger(Number(key))
 
+/** A plain string entry is that character's prompt. */
+const characterEntry = (entry:unknown):NAICharacterPrompt =>
+    typeof entry === 'string' ? { prompt: entry } : entry as NAICharacterPrompt
+
 /**
  * Reads a Lua-supplied characters value as a list.
  * Only a plain Lua sequence crosses the bridge as an array. A table with holes or
  * named keys, and an empty table, arrive as an object keyed by the Lua keys, so its
  * integer keys are read in ascending order and the other keys are ignored.
+ * An entry that is a plain string becomes { prompt: <string> }.
  * Returns null when the value is not a table at all.
  */
 export function normalizeNAICharacterList(value:unknown):NAICharacterPrompt[]|null{
@@ -52,16 +57,16 @@ export function normalizeNAICharacterList(value:unknown):NAICharacterPrompt[]|nu
         return []
     }
     if(Array.isArray(value)){
-        return value
+        return value.map(characterEntry)
     }
     if(typeof value !== 'object' || value === null){
         return null
     }
-    const table = value as Record<string, NAICharacterPrompt>
+    const table = value as Record<string, unknown>
     return Object.keys(table)
         .filter(isIntegerKey)
         .sort((a, b) => Number(a) - Number(b))
-        .map((key) => table[key])
+        .map((key) => characterEntry(table[key]))
 }
 
 const promptText = (value:unknown) => typeof value === 'string' ? value : ''

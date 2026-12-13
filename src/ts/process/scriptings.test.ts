@@ -699,6 +699,7 @@ test.each([
   ['holes', '{ { prompt = "a" }, nil, { prompt = "c", x = 0.7 } }', ['a', 'c'], [null, { x: 0.7, y: 0 }]],
   ['named keys', '{ { prompt = "a" }, foo = "bar" }', ['a'], [null]],
   ['an explicit index 0', '{ [0] = { prompt = "z" }, { prompt = "a" } }', ['z', 'a'], [null, null]],
+  ['plain string entries', '{ "1girl (smile)", { prompt = "1boy" } }', ['1girl {smile}', '1boy'], [null, null]],
 ])('Lua generateImage reads a characters table with %s as a list', async (_name, table, positives, centers) => {
   const { res, options } = await runGenerateImage({ sdProvider: 'novelai', NAIImgModel: 'nai-diffusion-4-5-full' }, `"base", "", { characters = ${table} }`)
   expect(res).toBe('{{inlay::image-id}}')

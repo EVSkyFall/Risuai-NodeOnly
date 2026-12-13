@@ -192,6 +192,24 @@ describe('an overload retry starts a new answer', () => {
         })
     })
 
+    test('completes with no unhandled rejection when cancelling the overloaded stream rejects', async () => {
+        const unhandled = vi.fn()
+        process.on('unhandledRejection', unhandled)
+        try {
+            const { text, fetchNative } = await run(
+                body([encoder.encode(textBlock + delta('가') + overload)], false, true),
+                body([encoder.encode(textBlock + delta('다') + end)]),
+                { antiServerOverloads: true },
+            )
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            expect(fetchNative).toHaveBeenCalledOnce()
+            expect(text).toBe('다')
+            expect(unhandled).not.toHaveBeenCalled()
+        } finally {
+            process.off('unhandledRejection', unhandled)
+        }
+    })
+
     test('without thinking state left from the overloaded stream', async () => {
         const { text } = await retry(
             thinkingBlock + thinkingDelta('old') + overload,
@@ -298,5 +316,16 @@ describe('a connection lost mid-stream', () => {
         } finally {
             process.off('unhandledRejection', unhandled)
         }
+    })
+
+    test('a full retry after complete lines were parsed reads the new stream from its first line', async () => {
+        // message_start and ping move the line index past 0 but carry no content,
+        // so the drop leads to a full retry rather than a continuation.
+        const started = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg"}}\n\n'
+            + 'event: ping\ndata: {"type":"ping"}\n\n'
+        const { text, fetchNative } = await run(body([encoder.encode(started)], true), body([encoder.encode(textBlock + delta('다') + end)]))
+        expect(fetchNative).toHaveBeenCalledOnce()
+        expect((fetchNative.mock.calls[0][1] as { interceptor: string }).interceptor).toBe('anthropic_streaming_retry')
+        expect(text).toBe('다')
     })
 })

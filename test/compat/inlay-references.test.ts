@@ -88,47 +88,55 @@ function writeArchiveMetaRow(saveDir: string, key: string, meta: unknown) {
   }
 }
 
+async function importedServer() {
+  const server = await spawnServer()
+  servers.push(server)
+  const client = await createClient(server.port, server.password)
+  expect((await client.importBackup(buildBackup())).ok).toBe(true)
+  return { server, client }
+}
+
+/**
+ * The save folder of a stopped server holding the backup with "arch" archived
+ * and moved to the stub list like the client does, so its chats left the live
+ * store and only the archive row can vouch for them.
+ */
+async function archivedSave() {
+  const { server, client } = await importedServer()
+  const archived = await client.fetch('/api/characters/arch/archive', { method: 'POST' })
+  expect(archived.status).toBe(200)
+  const { stub } = await archived.json() as any
+  const read = await client.fetch('/api/read', { headers: { 'file-path': DB_KEY_HEX } })
+  const db = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(await read.arrayBuffer()))) as any
+  const patched = await client.fetch('/api/patch', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'file-path': DB_KEY_HEX },
+    body: JSON.stringify({
+      patch: [
+        { op: 'remove', path: `/characters/${db.characters.findIndex((c: any) => c.chaId === 'arch')}` },
+        { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [stub] },
+      ],
+      expectedHash: utils.calculateHash(db).toString(16),
+    }),
+  })
+  expect(patched.status).toBe(200)
+  // Stopping a child on Windows skips the shutdown flush.
+  expect((await client.fetch('/api/db/flush', { method: 'POST' })).status).toBe(200)
+  await stop(server)
+  return path.join(server.cwd, 'save')
+}
+
+// Each test sets up its own servers, so any one of them can run alone.
 describe('inlay references', () => {
-  let first: ServerHandle
-  let second: ServerHandle
-  let client: RisuClient
-
   test('count the other swipes and script variables of a chat', async () => {
-    first = await spawnServer()
-    servers.push(first)
-    client = await createClient(first.port, first.password)
-    expect((await client.importBackup(buildBackup())).ok).toBe(true)
-
+    const { client } = await importedServer()
     const { refCounts } = await scan(client)
     for (const id of ['l-data', 'l-swipe', 'l-var']) expect(refCounts[id]).toBeGreaterThan(0)
   })
 
   test('an archive row counted by the old scanner is counted again', async () => {
-    const archived = await client.fetch('/api/characters/arch/archive', { method: 'POST' })
-    expect(archived.status).toBe(200)
-    const { stub } = await archived.json() as any
-    // Move it to the stub list like the client does, so its chats leave the
-    // live store and only the archive row can vouch for them.
-    const read = await client.fetch('/api/read', { headers: { 'file-path': DB_KEY_HEX } })
-    const db = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(await read.arrayBuffer()))) as any
-    const patched = await client.fetch('/api/patch', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'file-path': DB_KEY_HEX },
-      body: JSON.stringify({
-        patch: [
-          { op: 'remove', path: `/characters/${db.characters.findIndex((c: any) => c.chaId === 'arch')}` },
-          { op: 'add', path: '/nodeOnlyArchivedCharacters', value: [stub] },
-        ],
-        expectedHash: utils.calculateHash(db).toString(16),
-      }),
-    })
-    expect(patched.status).toBe(200)
-    // Stopping a child on Windows skips the shutdown flush.
-    expect((await client.fetch('/api/db/flush', { method: 'POST' })).status).toBe(200)
-    await stop(first)
-
     // A row written now counts them; make it look like one written before.
-    const firstSave = path.join(first.cwd, 'save')
+    const firstSave = await archivedSave()
     const { key, meta } = archiveMetaRow(firstSave)
     for (const id of ['a-data', 'a-swipe', 'a-var']) expect(meta.inlayRefs[id]).toBeGreaterThan(0)
     // Written with the list of its cold chats (none), so the version decides.
@@ -137,7 +145,7 @@ describe('inlay references', () => {
     meta.inlayRefs = { 'a-data': 1 }
     writeArchiveMetaRow(firstSave, key, meta)
 
-    second = await spawnServer({ seedSave: (saveDir) => cp(firstSave, saveDir, { recursive: true }) })
+    const second = await spawnServer({ seedSave: (saveDir) => cp(firstSave, saveDir, { recursive: true }) })
     servers.push(second)
     const after = await createClient(second.port, second.password)
     const result = await scan(after)
@@ -155,14 +163,14 @@ describe('inlay references', () => {
   })
 
   test('an archive row from before cold chats were recorded is counted from its payload and records them once', async () => {
-    const secondSave = path.join(second.cwd, 'save')
-    const { key, meta } = archiveMetaRow(secondSave)
+    const savedAfterArchive = await archivedSave()
+    const { key, meta } = archiveMetaRow(savedAfterArchive)
     delete meta.coldStorageKeys
     delete meta.inlayRefsVersion
     meta.inlayRefs = {}
-    writeArchiveMetaRow(secondSave, key, meta)
+    writeArchiveMetaRow(savedAfterArchive, key, meta)
 
-    const third = await spawnServer({ seedSave: (saveDir) => cp(secondSave, saveDir, { recursive: true }) })
+    const third = await spawnServer({ seedSave: (saveDir) => cp(savedAfterArchive, saveDir, { recursive: true }) })
     servers.push(third)
     const result = await scan(await createClient(third.port, third.password))
     for (const id of ['a-data', 'a-swipe', 'a-var']) expect(result.refCounts[id]).toBeGreaterThan(0)

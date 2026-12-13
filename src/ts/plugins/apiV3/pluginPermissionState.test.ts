@@ -22,6 +22,7 @@ function makeHarness(initialState: PersistedPluginPermissionState | null = null,
     let seedRecord = options.seedRecord ? structuredClone(options.seedRecord) : null
     let seedReadFailures = 0
     let seedWriteFailures = 0
+    let seedReadGate: Promise<void> | null = null
     let removeCount = 0
     const writes: PersistedPluginPermissionState[] = []
     const seedWrites: DbWriteSeedRecord[] = []
@@ -43,6 +44,7 @@ function makeHarness(initialState: PersistedPluginPermissionState | null = null,
         ...(options.installed ? {
             dbWriteSeed: {
                 read: async () => {
+                    if (seedReadGate) await seedReadGate
                     if (seedReadFailures > 0) {
                         seedReadFailures--
                         throw new Error('seed read failed')
@@ -73,6 +75,15 @@ function makeHarness(initialState: PersistedPluginPermissionState | null = null,
         getSeedRecord: () => seedRecord,
         failSeedReads: (count: number) => { seedReadFailures = count },
         failSeedWrites: (count: number) => { seedWriteFailures = count },
+        /** Seed reads wait (a link that never answers) until the returned release is called. */
+        holdSeedReads: () => {
+            const gate = deferred<void>()
+            seedReadGate = gate.promise
+            return () => {
+                seedReadGate = null
+                gate.resolve()
+            }
+        },
         getRemoveCount: () => removeCount,
         restart: () => {
             harness.manager = create()
@@ -98,6 +109,26 @@ async function waitFor(predicate: () => boolean) {
         await new Promise(resolve => setTimeout(resolve, 0))
     }
     throw new Error('condition was not reached')
+}
+
+function track<T>(promise: Promise<T>) {
+    const state = { settled: false, value: undefined as T | undefined, error: undefined as unknown }
+    promise.then((value) => {
+        state.settled = true
+        state.value = value
+    }, (error) => {
+        state.settled = true
+        state.error = error
+    })
+    return state
+}
+
+/** The promise's value, failing the test unless it settles within a few ticks. */
+async function settlesSoon<T>(promise: Promise<T>): Promise<T> {
+    const state = track(promise)
+    await waitFor(() => state.settled)
+    if (state.error) throw state.error
+    return state.value as T
 }
 
 describe('plugin permission preset state', () => {
@@ -398,6 +429,22 @@ describe('v3 permission wiring', () => {
         expect(source).toContain("const dbWriteSeedKey = 'cache/plugin-permissions/dbwrite-seed.json'")
         expect(source).not.toMatch(/pluginPermissionCache|createPluginPermissionGate|getPluginScriptHash/)
     })
+
+    it('words the Korean database permissions and the refused-write notice in plain language', async () => {
+        const { languageKorean } = await import('../../../lang/ko')
+        expect(languageKorean.pluginPermissionLabels.db).toEqual({
+            name: '전체 데이터베이스 읽기',
+            desc: "채팅, 캐릭터, 설정을 포함한 데이터베이스 전체를 읽을 수 있습니다. 수정하려면 '데이터베이스 수정' 권한이 따로 필요합니다.",
+        })
+        expect(languageKorean.pluginPermissionLabels.dbWrite).toEqual({
+            name: '데이터베이스 수정',
+            desc: '캐릭터, 채팅, 모듈, 설정을 수정하고 저장할 수 있습니다. 예를 들어 캐릭터를 편집하거나 채팅 내용을 다시 쓸 수 있습니다.',
+        })
+        // v3.svelte.ts fills the plugin's name in with .replace("{}", name).
+        expect(languageKorean.dbWriteAllowedNextWrite.replace('{}', 'Plug')).toBe(
+            '"Plug" 플러그인의 데이터 수정을 허용했지만, 이번 수정 한 건은 적용하지 않았습니다. 허용 여부를 묻는 동안 플러그인이 덮어쓰려던 채팅이 바뀌어, 데이터를 다시 읽고 재시도하라고 플러그인에 알렸습니다.',
+        )
+    })
 })
 
 // Upstream's three dbWrite tests (pluginPermissionCache.test.ts, removed with
@@ -606,6 +653,104 @@ describe('dbWrite seed for plugins installed at the update', () => {
         expect(prompt).not.toHaveBeenCalled()
         expect(harness.getSeedRecord()!.plugins).toEqual(['A'])
         expect(harness.manager.answersWithoutDialog('A', 'dbWrite', 'periodically')).toBe(true)
+    })
+
+    it('a failed seed write while choosing Ask changes nothing, so the retry withdraws the seed for good', async () => {
+        const harness = makeHarness(null, { installed: ['A'] })
+        await harness.manager.prepare()
+
+        harness.failSeedWrites(1)
+        await expect(harness.manager.setPreset('A', 'dbWrite', 'unset')).rejects.toThrow('seed write failed')
+        expect(harness.getSeedRecord()!.plugins).toEqual(['A'])
+        expect((await harness.manager.listStates('A')).dbWrite).toBe('granted')
+
+        await harness.manager.setPreset('A', 'dbWrite', 'unset')
+        expect(harness.getSeedRecord()!.plugins).toEqual([])
+
+        const manager = harness.restart()
+        const prompt = dbWritePrompt()
+        expect(await manager.getPermission('A', 'dbWrite', 'periodically', prompt)).toBe(false)
+        expect(prompt).toHaveBeenCalledOnce()
+        expect((await manager.listStates('A')).dbWrite).toBe('unset')
+    })
+
+    it('concurrent dbWrite choices withdraw every seeded plugin they cover and keep the last choice', async () => {
+        const harness = makeHarness(null, { installed: ['A', 'B'] })
+        await harness.manager.prepare()
+        await Promise.all([
+            harness.manager.setPreset('A', 'dbWrite', 'unset'),
+            harness.manager.setPreset('B', 'dbWrite', 'denied'),
+            harness.manager.setPreset('A', 'dbWrite', 'granted'),
+        ])
+        expect(harness.getSeedRecord()!.plugins).toEqual([])
+        expect((await harness.manager.listStates('A')).dbWrite).toBe('granted')
+        expect((await harness.manager.listStates('B')).dbWrite).toBe('denied')
+    })
+
+    it('a seed read that never answers holds up only the dbWrite answers that need the seed', async () => {
+        const harness = makeHarness({
+            given: [permissionKeyOf('A', 'provider'), permissionKeyOf('Allowed', 'dbWrite')],
+            denied: [],
+            explicitDenied: [permissionKeyOf('Blocked', 'dbWrite')],
+            cache: [],
+        }, { installed: ['A', 'Allowed', 'Blocked', 'Fresh', 'Chosen'] })
+        const release = harness.holdSeedReads()
+        const boot = track(harness.manager.prepare())
+        const prompt = vi.fn(async () => true)
+
+        // Other permissions, the panel, and presets of other permissions.
+        expect(await settlesSoon(harness.manager.getPermission('A', 'provider', 'periodically', prompt))).toBe(true)
+        expect(await settlesSoon(harness.manager.getPermission('A', 'fetchLogs', false, prompt))).toBe(true)
+        expect(prompt).toHaveBeenCalledOnce()
+        expect((await settlesSoon(harness.manager.listStates('A'))).provider).toBe('granted')
+        await settlesSoon(harness.manager.setPreset('A', 'sendChat', 'denied'))
+        expect((await settlesSoon(harness.manager.listStates('A'))).sendChat).toBe('denied')
+
+        // A plugin with its own dbWrite decision answers from the state file,
+        // and Allow chosen in the panel needs no seed either.
+        await settlesSoon(harness.manager.setPreset('Chosen', 'dbWrite', 'granted'))
+        expect(await settlesSoon(harness.manager.getPermissionDecision('Chosen', 'dbWrite', 'periodically', prompt)))
+            .toEqual({ granted: true, waited: false })
+        expect(await settlesSoon(harness.manager.getPermissionDecision('Allowed', 'dbWrite', 'periodically', prompt)))
+            .toEqual({ granted: true, waited: false })
+        expect(await settlesSoon(harness.manager.getPermission('Blocked', 'dbWrite', 'periodically', prompt))).toBe(false)
+        expect(harness.manager.answersWithoutDialog('Allowed', 'dbWrite', 'periodically')).toBe(true)
+        expect(harness.manager.answersWithoutDialog('Blocked', 'dbWrite', 'periodically')).toBe(true)
+        expect(harness.manager.answersWithoutDialog('Fresh', 'dbWrite', 'periodically')).toBe(false)
+
+        // One without waits for the seed, and then starts at Allow.
+        const fresh = track(harness.manager.getPermission('Fresh', 'dbWrite', 'periodically', prompt))
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setTimeout(resolve, 0))
+        expect(fresh.settled).toBe(false)
+        expect(boot.settled).toBe(false)
+        release()
+        await waitFor(() => fresh.settled && boot.settled)
+        expect(fresh.value).toBe(true)
+        expect(prompt).toHaveBeenCalledOnce()
+        expect(harness.getSeedRecord()!.plugins).toEqual(['A', 'Fresh'])
+        expect((await harness.manager.listStates('Chosen')).dbWrite).toBe('granted')
+    })
+
+    it('a plugin set to Allow or Block answers while the seed write keeps failing', async () => {
+        const harness = makeHarness({
+            given: [permissionKeyOf('Allowed', 'dbWrite')],
+            denied: [],
+            explicitDenied: [permissionKeyOf('Blocked', 'dbWrite')],
+            cache: [],
+        }, { installed: ['Allowed', 'Blocked', 'Fresh', 'Chosen'] })
+        harness.failSeedWrites(Number.POSITIVE_INFINITY)
+        const prompt = vi.fn(async () => true)
+
+        await expect(harness.manager.prepare()).rejects.toThrow('seed write failed')
+        await harness.manager.setPreset('Chosen', 'dbWrite', 'granted')
+        expect(await harness.manager.getPermissionDecision('Chosen', 'dbWrite', 'periodically', prompt))
+            .toEqual({ granted: true, waited: false })
+        expect(await harness.manager.getPermissionDecision('Allowed', 'dbWrite', 'periodically', prompt))
+            .toEqual({ granted: true, waited: false })
+        expect(await harness.manager.getPermission('Blocked', 'dbWrite', 'periodically', prompt)).toBe(false)
+        await expect(harness.manager.getPermission('Fresh', 'dbWrite', 'periodically', prompt)).rejects.toThrow('seed write failed')
+        expect(prompt).not.toHaveBeenCalled()
+        expect(harness.getSeedRecord()).toBeNull()
     })
 
     it('a dbWrite choice in the panel waits for the seed, so the seed cannot undo it', async () => {

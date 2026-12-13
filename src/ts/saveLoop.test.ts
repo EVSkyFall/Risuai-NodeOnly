@@ -19,6 +19,8 @@ let tick: () => Promise<void>
 vi.doMock('./stores.svelte', async () => ({
     DBState: { get db() { return state.db }, set db(value: Db) { state.db = value } },
     selectedCharID: (await import('svelte/store')).writable(-1),
+    // The save-error clock holds back while another dialog is open.
+    alertStore: (await import('svelte/store')).writable({ type: 'none', msg: '' }),
 }))
 vi.doMock('./storage/database.svelte', () => ({
     getDatabase: () => state.db,
