@@ -104,16 +104,16 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
     // never the other permissions.
     let dbWriteSeedLoaded = !deps.dbWriteSeed
     let dbWriteSeedPromise: Promise<void> | null = null
-    // dbWrite presets run one at a time per plugin, in call order, so one
-    // plugin waiting on the seed record never holds up another's choice.
+    // A plugin's preset choices and resets run one at a time, in call order,
+    // so a reset always lands after a choice made before it (seed withdrawal
+    // included), and one plugin waiting on the seed record never holds up
+    // another plugin. A reset-all waits for every choice made before it, and
+    // choices made after it wait for it.
     const dbWritePresetChains = new Map<string, Promise<unknown>>()
+    let resetAllTail: Promise<unknown> = Promise.resolve()
     // Withdrawals from the seed record are a read-modify-write of one file:
     // they run one at a time.
     let seedRecordChain: Promise<unknown> = Promise.resolve()
-    // Resets counted when they are called, so a dbWrite choice made before a
-    // reset and still waiting on the seed record never lands after it.
-    let resetAllCalls = 0
-    const pluginResetCalls = new Map<string, number>()
 
     const enqueueMutation = <T>(operation: () => Promise<T>): Promise<T> => {
         const run = mutationChain.catch(() => {}).then(operation)
@@ -334,10 +334,28 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         })
     }
 
+    const afterPluginTurn = (pluginName: string) => Promise.all([
+        (dbWritePresetChains.get(pluginName) ?? Promise.resolve()).catch(() => {}),
+        resetAllTail.catch(() => {}),
+    ])
+
+    const takePluginTurn = <T>(pluginName: string, run: Promise<T>) => {
+        const tail = run.catch(() => {})
+        dbWritePresetChains.set(pluginName, tail)
+        void tail.then(() => {
+            if (dbWritePresetChains.get(pluginName) === tail) dbWritePresetChains.delete(pluginName)
+        })
+        return run
+    }
+
     const resetAll = () => {
-        resetAllCalls++
-        retrySeedLoad()
-        return resetAllLoaded()
+        const before = Promise.all([...dbWritePresetChains.values(), resetAllTail].map(turn => turn.catch(() => {})))
+        const run = before.then(() => {
+            retrySeedLoad()
+            return resetAllLoaded()
+        })
+        resetAllTail = run.catch(() => {})
+        return run
     }
 
     const resetAllLoaded = () => enqueueMutation(async () => {
@@ -357,11 +375,10 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         await deps.removeState()
     })
 
-    const resetPlugin = (pluginName: string) => {
-        pluginResetCalls.set(pluginName, (pluginResetCalls.get(pluginName) ?? 0) + 1)
+    const resetPlugin = (pluginName: string) => takePluginTurn(pluginName, afterPluginTurn(pluginName).then(() => {
         retrySeedLoad()
         return resetPluginLoaded(pluginName)
-    }
+    }))
 
     const resetPluginLoaded = (pluginName: string) => enqueueMutation(async () => {
         await ensureLoaded()
@@ -443,15 +460,14 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         permissionDesc: PluginPermissionDesc,
         state: PluginPermissionPresetState,
     ) => {
-        if (permissionDesc !== 'dbWrite') return setPresetLoaded(pluginName, permissionDesc, state)
-        // A reset called after this choice wins over it, even when the choice
-        // was still waiting on the seed record when the reset ran.
-        const allAtCall = resetAllCalls
-        const pluginAtCall = pluginResetCalls.get(pluginName) ?? 0
-        const superseded = () => allAtCall !== resetAllCalls
-            || pluginAtCall !== (pluginResetCalls.get(pluginName) ?? 0)
-        const previous = dbWritePresetChains.get(pluginName) ?? Promise.resolve()
-        const run = previous.catch(() => {}).then(async () => {
+        // Every choice takes the plugin's turn, so it keeps its call order with
+        // a reset of the same plugin that is still waiting for an earlier choice.
+        if (permissionDesc !== 'dbWrite') {
+            return takePluginTurn(pluginName, afterPluginTurn(pluginName).then(() => (
+                setPresetLoaded(pluginName, permissionDesc, state)
+            )))
+        }
+        return takePluginTurn(pluginName, afterPluginTurn(pluginName).then(async () => {
             // Allow needs no seed: a plugin with a decision is never seeded.
             if (state !== 'granted') {
                 // Ask or Block must see the seed, or a seed loaded later would
@@ -459,27 +475,18 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
                 // rewritten without it, so the seeded Allow is withdrawn at its
                 // source first; if that fails, the choice is not applied at all.
                 await ensureDbWriteSeed()
-                if (superseded()) return
                 await unseedDbWrite(pluginName)
             }
-            await setPresetLoaded(pluginName, permissionDesc, state, superseded)
-        })
-        const tail = run.catch(() => {})
-        dbWritePresetChains.set(pluginName, tail)
-        void tail.then(() => {
-            if (dbWritePresetChains.get(pluginName) === tail) dbWritePresetChains.delete(pluginName)
-        })
-        return run
+            await setPresetLoaded(pluginName, permissionDesc, state)
+        }))
     }
 
     const setPresetLoaded = (
         pluginName: string,
         permissionDesc: PluginPermissionDesc,
         state: PluginPermissionPresetState,
-        superseded: () => boolean = () => false,
     ) => enqueueMutation(async () => {
         await ensureLoaded()
-        if (superseded()) return
         const permissionKey = permissionKeyOf(pluginName, permissionDesc)
         const pluginHash = await pluginHashOf(pluginName, permissionDesc)
 
@@ -571,8 +578,9 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
             return { granted: early.value, waited: false }
         }
         // The decision this call relied on to skip the seed may have been reset
-        // since: a dbWrite answer that needs the seed reads it before any dialog.
-        if (permissionDesc === 'dbWrite' && !dbWriteSeedLoaded) {
+        // since: a dbWrite answer that needs the seed reads it (a no-op once
+        // loaded) and is resolved again before any dialog.
+        if (permissionDesc === 'dbWrite') {
             await ensureDbWriteSeed()
             const seeded = await enqueueMutation(() => resolveAndPersistPromotion(
                 pluginName,
