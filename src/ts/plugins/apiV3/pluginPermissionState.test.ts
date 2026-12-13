@@ -843,6 +843,19 @@ describe('dbWrite seed for plugins installed at the update', () => {
         expect((await harness.manager.listStates('B')).sendChat).toBe('denied')
     })
 
+    it('a read made right after a choice or a reset, without awaiting it, sees the change', async () => {
+        const harness = makeHarness(undefined, { installed: ['A'] })
+        await harness.manager.prepare()
+        const prompt = vi.fn(async () => true)
+
+        void harness.manager.setPreset('A', 'sendChat', 'denied')
+        expect(await harness.manager.getPermission('A', 'sendChat', false, prompt)).toBe(false)
+        void harness.manager.resetPlugin('A')
+        expect(await harness.manager.getPermissionDecision('A', 'dbWrite', 'periodically', prompt))
+            .toEqual({ granted: true, waited: false })
+        expect(prompt).not.toHaveBeenCalled()
+    })
+
     it('a reset-all waits for every earlier choice, and a later choice waits for it', async () => {
         const harness = makeHarness(undefined, { installed: ['A', 'B'] })
         const release = harness.holdSeedReads()

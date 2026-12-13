@@ -109,8 +109,8 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
     // included), and one plugin waiting on the seed record never holds up
     // another plugin. A reset-all waits for every choice made before it, and
     // choices made after it wait for it.
-    const dbWritePresetChains = new Map<string, Promise<unknown>>()
-    let resetAllTail: Promise<unknown> = Promise.resolve()
+    const pluginTurns = new Map<string, Promise<unknown>>()
+    let resetAllTail: Promise<unknown> | null = null
     // Withdrawals from the seed record are a read-modify-write of one file:
     // they run one at a time.
     let seedRecordChain: Promise<unknown> = Promise.resolve()
@@ -334,27 +334,36 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         })
     }
 
-    const afterPluginTurn = (pluginName: string) => Promise.all([
-        (dbWritePresetChains.get(pluginName) ?? Promise.resolve()).catch(() => {}),
-        resetAllTail.catch(() => {}),
-    ])
-
-    const takePluginTurn = <T>(pluginName: string, run: Promise<T>) => {
+    // Runs work in the plugin's turn: at once when nothing earlier is still
+    // running (so its mutation is queued in call order with reads made right
+    // after the call), otherwise after the earlier turn and any reset-all.
+    const inPluginTurn = <T>(pluginName: string, work: () => Promise<T>): Promise<T> => {
+        const earlier = [pluginTurns.get(pluginName), resetAllTail].filter((turn): turn is Promise<unknown> => !!turn)
+        const run = earlier.length === 0
+            ? work()
+            : Promise.all(earlier.map(turn => turn.catch(() => {}))).then(work)
         const tail = run.catch(() => {})
-        dbWritePresetChains.set(pluginName, tail)
+        pluginTurns.set(pluginName, tail)
         void tail.then(() => {
-            if (dbWritePresetChains.get(pluginName) === tail) dbWritePresetChains.delete(pluginName)
+            if (pluginTurns.get(pluginName) === tail) pluginTurns.delete(pluginName)
         })
         return run
     }
 
     const resetAll = () => {
-        const before = Promise.all([...dbWritePresetChains.values(), resetAllTail].map(turn => turn.catch(() => {})))
-        const run = before.then(() => {
+        const earlier = [...pluginTurns.values(), ...(resetAllTail ? [resetAllTail] : [])]
+        const work = () => {
             retrySeedLoad()
             return resetAllLoaded()
+        }
+        const run = earlier.length === 0
+            ? work()
+            : Promise.all(earlier.map(turn => turn.catch(() => {}))).then(work)
+        const tail = run.catch(() => {})
+        resetAllTail = tail
+        void tail.then(() => {
+            if (resetAllTail === tail) resetAllTail = null
         })
-        resetAllTail = run.catch(() => {})
         return run
     }
 
@@ -375,10 +384,10 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         await deps.removeState()
     })
 
-    const resetPlugin = (pluginName: string) => takePluginTurn(pluginName, afterPluginTurn(pluginName).then(() => {
+    const resetPlugin = (pluginName: string) => inPluginTurn(pluginName, () => {
         retrySeedLoad()
         return resetPluginLoaded(pluginName)
-    }))
+    })
 
     const resetPluginLoaded = (pluginName: string) => enqueueMutation(async () => {
         await ensureLoaded()
@@ -463,11 +472,9 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         // Every choice takes the plugin's turn, so it keeps its call order with
         // a reset of the same plugin that is still waiting for an earlier choice.
         if (permissionDesc !== 'dbWrite') {
-            return takePluginTurn(pluginName, afterPluginTurn(pluginName).then(() => (
-                setPresetLoaded(pluginName, permissionDesc, state)
-            )))
+            return inPluginTurn(pluginName, () => setPresetLoaded(pluginName, permissionDesc, state))
         }
-        return takePluginTurn(pluginName, afterPluginTurn(pluginName).then(async () => {
+        return inPluginTurn(pluginName, async () => {
             // Allow needs no seed: a plugin with a decision is never seeded.
             if (state !== 'granted') {
                 // Ask or Block must see the seed, or a seed loaded later would
@@ -478,7 +485,7 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
                 await unseedDbWrite(pluginName)
             }
             await setPresetLoaded(pluginName, permissionDesc, state)
-        }))
+        })
     }
 
     const setPresetLoaded = (
