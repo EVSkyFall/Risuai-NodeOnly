@@ -149,15 +149,36 @@ export function normalizePromptTemplate(template: PromptItem[] | null | undefine
     return normalized as PromptItem[]
 }
 
+export const fallbackModelSlots = ['model', 'memory', 'emotion', 'translate', 'otherAx'] as const
+
+// Every fallback slot as an array. A preset written by hand or by another tool
+// can carry only some slots; a missing one made setDatabase throw on boot, and
+// boot then loaded an older snapshot instead of the database.
+export function normalizeFallbackModels(value: unknown, opts: { dropBlank?: boolean } = {}): NonNullable<botPreset['fallbackModels']> {
+    const source = (value && typeof value === 'object') ? value as Record<string, unknown> : {}
+    const out = {} as NonNullable<botPreset['fallbackModels']>
+    for (const slot of fallbackModelSlots) {
+        const list = Array.isArray(source[slot]) ? source[slot] as string[] : []
+        out[slot] = opts.dropBlank ? list.filter((v) => v !== '') : list
+    }
+    return out
+}
+
 /**
  * Per-entry defaults boot applies to each `botPresets` entry in `setDatabase`
  * (`localNetworkMode`, `localNetworkTimeoutSec`, prompt-template normalisation,
- * legacy string `openrouterProvider`). Does NOT mint an `id`.
+ * legacy string `openrouterProvider`, missing fallback slots). Does NOT mint an `id`.
  */
 export function applyBotPresetEntryDefaults<T extends Partial<botPreset>>(preset: T): T {
     if (!preset || typeof preset !== 'object') return preset
     if (Array.isArray(preset.promptTemplate)) {
         preset.promptTemplate = normalizePromptTemplate(preset.promptTemplate) ?? undefined
+    }
+    // Fill a partial one: selecting it in upstream RisuAI after a .bin
+    // export would otherwise break that install's next boot.
+    const fallbackModels = preset.fallbackModels as Record<string, unknown> | undefined
+    if (fallbackModels && fallbackModelSlots.some((slot) => !Array.isArray(fallbackModels[slot]))) {
+        preset.fallbackModels = normalizeFallbackModels(fallbackModels)
     }
     if (typeof preset.openrouterProvider === 'string') {
         const oldProvider = preset.openrouterProvider as unknown as string
@@ -274,13 +295,7 @@ export function applyPresetToRoot(db: Database, newPres: botPreset): Database {
     db.adaptiveThinkingEffort = newPres.adaptiveThinkingEffort ?? 'high'
     db.outputImageModal = newPres.outputImageModal ?? false
     if (!db.doNotChangeFallbackModels) {
-        db.fallbackModels = cloneUnitValue(newPres.fallbackModels) ?? {
-            memory: [],
-            emotion: [],
-            translate: [],
-            otherAx: [],
-            model: [],
-        }
+        db.fallbackModels = normalizeFallbackModels(cloneUnitValue(newPres.fallbackModels))
         db.fallbackWhenBlankResponse = newPres.fallbackWhenBlankResponse ?? false
     }
     if (db.disableSeperateParameterChangeOnPresetChange) {

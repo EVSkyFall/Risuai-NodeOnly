@@ -5,6 +5,7 @@ import {
     repairInlayAssetRecords,
     writeInlayImage,
 } from '../files/inlays'
+import type { InlayTarget } from '../files/inlayMeta'
 import {
     generateAIImageTyped,
     type ImageGenerationPriority,
@@ -87,7 +88,6 @@ import type {
 } from './types'
 
 export const ILLUSTRATION_EXECUTOR_POLL_MS = 5_000
-export const ILLUSTRATION_IMAGE_DECODE_TIMEOUT_MS = 15_000
 // A blocked_config V2 job whose captured target re-verifies via a LIVE backend probe
 // (webui-flat probe-and-revalidate) must not fire that GET on every 5s executor poll.
 // Every other resume path recomputes a purely local fingerprint at zero network cost, so
@@ -176,6 +176,88 @@ async function cancelExecutorJob(
     }
     emitIllustrationWakeHint('job_changed', job.turnId, job.jobId)
     return job
+}
+
+// The inlay image decode has no time limit, so a decode that never settles needs another way
+// out. While a job's image is still decoding, a cancel of that job made after its write began,
+// or stopping the executor, aborts the write; it then settles as an uncertain asset write like
+// any other failed write. A job cancelled before its image arrived keeps the image as before
+// (§20), and once the image has loaded or failed nothing here aborts the write.
+type PendingImageDecode = {
+    checkCancel: () => void
+    abortIfDecoding: () => void
+}
+
+const pendingImageDecodes = new Set<PendingImageDecode>()
+
+function checkPendingImageDecodesForCancel(): void {
+    for (const pending of [...pendingImageDecodes]) pending.checkCancel()
+}
+
+function abortPendingImageDecodes(): void {
+    for (const pending of [...pendingImageDecodes]) pending.abortIfDecoding()
+}
+
+async function writeJobInlayImage(
+    writing: IllustrationJobRecordV1,
+    source: string,
+    options: { id: string, target: InlayTarget },
+): Promise<void> {
+    const image = new Image()
+    const controller = new AbortController()
+    const cancelledBeforeWrite = writing.cancelRequestedAt !== undefined
+    let decodeSettled = false
+    let checking = false
+    let checkAgain = false
+    let poll: ReturnType<typeof setInterval> | null = null
+    const stopPolling = () => {
+        if (poll !== null) clearInterval(poll)
+        poll = null
+    }
+    const markDecodeSettled = () => {
+        decodeSettled = true
+        stopPolling()
+    }
+    const decoding = () => !decodeSettled && !image.complete && !controller.signal.aborted
+    const pending: PendingImageDecode = {
+        checkCancel: () => {
+            if (cancelledBeforeWrite || !decoding()) return
+            if (checking) {
+                // The read in flight may predate this cancel; read once more after it.
+                checkAgain = true
+                return
+            }
+            checking = true
+            void illustrationJobStore.getJob(writing.jobId).then((latest) => {
+                if (latest?.cancelRequestedAt !== undefined && decoding()) controller.abort()
+            }, () => {
+                // An unreadable ledger leaves the decode running; the next wake or poll reads again.
+            }).finally(() => {
+                checking = false
+                if (checkAgain) {
+                    checkAgain = false
+                    pending.checkCancel()
+                }
+            })
+        },
+        abortIfDecoding: () => {
+            if (decoding()) controller.abort()
+        },
+    }
+    image.addEventListener('load', markDecodeSettled, { once: true })
+    image.addEventListener('error', markDecodeSettled, { once: true })
+    pendingImageDecodes.add(pending)
+    // A cancel made in this tab wakes the executor at once; the poll also sees one made in another tab.
+    if (!cancelledBeforeWrite) poll = setInterval(pending.checkCancel, ILLUSTRATION_EXECUTOR_POLL_MS)
+    try {
+        image.src = source
+        await writeInlayImage(image, { ...options, signal: controller.signal })
+    } finally {
+        stopPolling()
+        pendingImageDecodes.delete(pending)
+        image.removeEventListener('load', markDecodeSettled)
+        image.removeEventListener('error', markDecodeSettled)
+    }
 }
 
 async function transitionPreDispatchJob(
@@ -1258,12 +1340,9 @@ async function processQueuedRevisionJob(job: IllustrationJobRecordV1, epoch: num
     }
 
     try {
-        const image = new Image()
-        image.src = attempt.result.bytesOrDataUrl
-        await writeInlayImage(image, {
+        await writeJobInlayImage(writing, attempt.result.bytesOrDataUrl, {
             id: assetId,
             target: { charId: job.target!.chaId, chatId: job.target!.conversationId },
-            decodeTimeoutMs: ILLUSTRATION_IMAGE_DECODE_TIMEOUT_MS,
         })
         const written = await inspectInlayAssetIntegrity(assetId)
         if (written.status !== 'complete') throw new Error('asset integrity incomplete')
@@ -1731,12 +1810,9 @@ async function processQueuedJob(job: IllustrationJobRecordV1, epoch: number): Pr
     }
 
     try {
-        const image = new Image()
-        image.src = attempt.result.bytesOrDataUrl
-        await writeInlayImage(image, {
+        await writeJobInlayImage(generating, attempt.result.bytesOrDataUrl, {
             id: assetId,
             target: { charId: job.target!.chaId, chatId: job.target!.conversationId },
-            decodeTimeoutMs: ILLUSTRATION_IMAGE_DECODE_TIMEOUT_MS,
         })
         const integrity = await inspectInlayAssetIntegrity(assetId)
         if (integrity.status !== 'complete') throw new Error('asset integrity incomplete')
@@ -2271,12 +2347,9 @@ async function writeAndCommitV2ProviderImage(
     }
 
     try {
-        const image = new Image()
-        image.src = bytesOrDataUrl
-        await writeInlayImage(image, {
+        await writeJobInlayImage(generating, bytesOrDataUrl, {
             id: assetId,
             target: { charId: job.target!.chaId, chatId: job.target!.conversationId },
-            decodeTimeoutMs: ILLUSTRATION_IMAGE_DECODE_TIMEOUT_MS,
         })
         const integrity = await inspectInlayAssetIntegrity(assetId)
         if (integrity.status !== 'complete') throw new Error('asset integrity incomplete')
@@ -2541,6 +2614,7 @@ function beginIllustrationExecutor(generation: number): Promise<void> {
                 if (startWasSuperseded(generation)) throw stoppedStartError()
                 leaderActive = true
                 unregisterWakeListener = registerIllustrationExecutorWakeListener(() => {
+                    checkPendingImageDecodesForCancel()
                     void pokeExecutor()
                 })
                 readyResolve()
@@ -2619,6 +2693,8 @@ export async function stopIllustrationExecutor(): Promise<void> {
     const pendingAtStop = pendingRestartPromise
     stopResolve?.()
     if (!leaderActive) leadershipAbortController?.abort()
+    // The in-flight job still settles; only an image decode still pending now is ended.
+    abortPendingImageDecodes()
     if (pumpAtStop) await pumpAtStop
     if (leadershipAtStop) await leadershipAtStop
     if (pendingAtStop) await pendingAtStop.catch(() => undefined)

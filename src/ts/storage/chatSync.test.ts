@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { createChatSync, type ChatSyncEnv, type LiveChat } from './chatSync'
 import { createChatDeltaSync, type ChatFetchResult, type ChatSaveOptions, type ChatSaveOutcome } from './chatDeltaSync'
 import { canon, chatFingerprints, hash64, messageFingerprints } from './chatFingerprint'
@@ -719,4 +719,55 @@ describe('plugin writes to a chat that is not loaded', () => {
         expect(texts(w.stored.get('c'))).toEqual(['built from scratch'])
         expect(w.live.chats).toHaveLength(1)
     })
+})
+
+describe('a chat read that gets no answer is not taken for "absent"', () => {
+    const noAnswers: [string, () => Error][] = [
+        ['a timeout', () => new DOMException('No response within 120000ms', 'TimeoutError')],
+        ['a network error', () => new TypeError('Failed to fetch')],
+    ]
+
+    for (const [name, error] of noAnswers) {
+        test(`${name} while checking a fork id does not move this tab's version to one more chat`, async () => {
+            const w = world()
+            const chat = w.open(chatOf('c', [msg('a')]))
+            w.otherTab('c', (c) => c.message.push(msg('theirs')))
+            chat.message.push(msg('mine'))
+            // POST c (refused) -> GET c -> POST fork (stored, answer lost).
+            w.hooks.beforeFetch = () => { w.hooks.loseAnswer = true }
+            await expect(w.save('c')).rejects.toThrow()
+            // The retry's fork save meets its own stored attempt; the read that
+            // would recognise it gets no answer.
+            w.hooks.beforeFetch = (chatId) => { if (chatId === 'new-1') throw error() }
+            await expect(w.save('c')).rejects.toThrow()
+            await w.save('c')
+            await w.settle()
+            expect([...w.stored.keys()].sort()).toEqual(['c', 'new-1'])
+            expect(w.listed).toEqual(['new-1'])
+            expect(w.notices).toEqual(['Chat c (diverged)'])
+            expect(w.live.chats.map((c) => c.id)).toEqual(['c', 'new-1'])
+            expect(texts(w.live.chats[1])).toEqual(['a', 'mine'])
+            expect(texts(w.live.chats[0])).toEqual(['a', 'theirs'])
+        })
+
+        test(`${name} while reading the original after a fork leaves it loaded and tries again`, async () => {
+            vi.spyOn(console, 'warn').mockImplementation(() => {})
+            const w = world()
+            const chat = w.open(chatOf('c', [msg('a')]))
+            w.otherTab('c', (c) => c.message.push(msg('theirs')))
+            w.generating.add('c')
+            chat.message.push(msg('mine'))
+            await w.save('c')
+            w.generating.delete('c')
+            w.hooks.beforeFetch = (chatId) => { if (chatId === 'c') throw error() }
+            w.sync.generationsChanged()
+            await w.settle()
+            expect(w.live.chats.map((c) => c.id)).toEqual(['c', 'new-1'])
+            expect(w.live.chats[0]._placeholder).toBeUndefined()
+            expect(texts(w.live.chats[0])).toEqual(['a', 'theirs'])
+            expect(texts(w.live.chats[1])).toEqual(['a', 'mine'])
+            expect([...w.stored.keys()].sort()).toEqual(['c', 'new-1'])
+            vi.restoreAllMocks()
+        })
+    }
 })

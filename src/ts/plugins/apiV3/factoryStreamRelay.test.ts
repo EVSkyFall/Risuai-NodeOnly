@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { createStreamRelayBridge, GUEST_BRIDGE_SCRIPT, SandboxHost } from './factory';
+import { availableRootMethodsDeclaration, createStreamRelayBridge, GUEST_BRIDGE_SCRIPT, rootMethodNames, SandboxHost } from './factory';
 
 const bridge = createStreamRelayBridge();
 const NativeMessageChannel = MessageChannel;
@@ -108,7 +108,9 @@ function hostHarness(api: any, failPost?: (message: any) => void, Host = Sandbox
                 .replace(/function mapValue[^\n]*\{/, '$& window.walkCalls++;')
                 .replace('const abortControllers = new Map();', 'const abortControllers = new Map(); window.controllers = abortControllers;')
                 .replace('const pendingRequests = new Map();', 'const pendingRequests = new Map(); window.pendingRequests = pendingRequests;');
-            await new Function('window', 'return (async () => {' + instrumented + '})()')(guestWindow);
+            // guestDocument() declares the API's method list before the bridge.
+            const declaration = availableRootMethodsDeclaration(rootMethodNames(api));
+            await new Function('window', 'return (async () => {' + declaration + instrumented + '})()')(guestWindow);
             return {
                 api: guestWindow.Risuai,
                 controllers: guestWindow.controllers as Map<string, AbortController>,
@@ -680,7 +682,7 @@ describe('SandboxHost RESPONSE lifecycle', () => {
         // run() loads the guest document, whose first script after the
         // minifier still passes CPM's source check (bridge in <head>).
         const srcdoc = harness.frame.srcdoc;
-        expect(srcdoc).toBe(built.guestDocument((harness.host as any).csp, (harness.host as any).nonce, ''));
+        expect(srcdoc).toBe(built.guestDocument((harness.host as any).csp, (harness.host as any).nonce, '', ['_getPropertiesForInitialization', '_getAliases', 'fetch']));
         expect(srcdoc.indexOf('<script')).toBeLessThan(srcdoc.indexOf('<body>'));
         const match = srcdoc.match(/function\s+collectTransferables\b[\s\S]{0,3000}?return\s+transferables/);
         expect(match?.[0]).toContain('ReadableStream');

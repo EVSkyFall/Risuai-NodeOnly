@@ -34,3 +34,59 @@ test.each(['model', 'memory'])('a transient job connection loss remains retryabl
     expect(dispatch).toHaveBeenCalledTimes(2)
     expect(dispatch.mock.calls[0][0].chatId).toBe(dispatch.mock.calls[1][0].chatId)
 })
+
+function hookedRequest(deps: Record<string, unknown>) {
+    const helpers = ['unescapeBeforeRequestMeta', 'copyBeforeRequestMeta', 'replacerWithTimeout', 'requestChatDataInner']
+    return evaluate(`${helpers.map(name => fn(name).getText(ast)).join('; ')}; return requestChatDataInner;`, {
+        REPLACER_BEFORE_TIMEOUT_MS: 600000, REPLACER_AFTER_TIMEOUT_MS: 60000,
+        getDatabase: () => ({ requestRetrys: 1 }), safeStructuredClone: structuredClone,
+        getTools: async () => [], risuUnescape: (x: string) => x,
+        getCurrentCharacter: () => ({}), getCurrentChat: () => ({}), shouldStageMainRequestSnapshot: () => false,
+        raceAbort, throwIfAborted,
+        ...deps,
+    })
+}
+
+test('each attempt applies request hooks to the original messages once', async () => {
+    const before = vi.fn((messages: { content: string }[]) => {
+        messages[0].content += 'B'
+        return messages
+    })
+    const runTrigger = vi.fn(async (_char, _mode, args) => {
+        const messages = JSON.parse(args.displayData)
+        messages[0].content += 'T'
+        return { displayData: JSON.stringify(messages) }
+    })
+    const seen: string[] = []
+    const dispatch = vi.fn(async (arg: { formated: { content: string }[] }) => {
+        seen.push(arg.formated[0].content)
+        return seen.length === 1 ? { type: 'fail', result: 'retry' } : { type: 'success', result: 'ok' }
+    })
+    const request = hookedRequest({
+        pluginV2: { replacerbeforeRequest: new Set([before]), replacerafterRequest: new Set() },
+        runTrigger, requestChatDataMain: dispatch,
+        console: { warn: vi.fn(), error: vi.fn(), log: vi.fn() },
+    })
+    const messages = [{ role: 'user', content: 'A' }]
+    await expect(request({ replayExact: false, formated: messages, bias: {}, tools: [] }, 'model')).resolves.toMatchObject({ type: 'success', result: 'ok' })
+    expect(seen).toEqual(['ABT', 'ABT'])
+    expect(messages[0].content).toBe('A')
+})
+
+test('a request with no request trigger passes the prompt through without logging an error', async () => {
+    const error = vi.fn()
+    const seen: string[] = []
+    const request = hookedRequest({
+        pluginV2: { replacerbeforeRequest: new Set(), replacerafterRequest: new Set() },
+        // runTrigger answers null when the character and modules have no triggers.
+        runTrigger: vi.fn(async () => null),
+        requestChatDataMain: vi.fn(async (arg: { formated: { content: string }[] }) => {
+            seen.push(arg.formated[0].content)
+            return { type: 'success', result: 'ok' }
+        }),
+        console: { warn: vi.fn(), error, log: vi.fn() },
+    })
+    await expect(request({ replayExact: false, formated: [{ role: 'user', content: 'A' }], bias: {}, tools: [] }, 'model')).resolves.toMatchObject({ type: 'success' })
+    expect(seen).toEqual(['A'])
+    expect(error).not.toHaveBeenCalled()
+})

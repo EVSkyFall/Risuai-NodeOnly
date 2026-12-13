@@ -143,10 +143,20 @@ test('S4: corrupt rows do not block restoration; missing keys are cached until a
 })
 
 const coldHeader = '\uEF01COLDSTORAGE\uEF01'
+const INLAY_REFS_VERSION = Number(/^const INLAY_REFS_VERSION = (\d+);/m.exec(source)![1])
 function inlayHarness(read: any, extra: Record<string, any> = {}) {
     return harness({ COLD_STORAGE_HEADER: coldHeader, INLAY_REF_RE: /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g,
-        readColdStorageJsonEntry: read, ...extra,
-    }, ['isColdStorageChat', 'addInlayRefCounts'])
+        readColdStorageJsonEntry: read, INLAY_REFS_VERSION, ...extra,
+    }, ['isColdStorageChat', 'addInlayRefCounts', 'archiveColdStorageKeys'])
+}
+const archiveMetaKey = (id: string, at: number) => `archive-meta/${id}/${at}`
+function scanRoute(h: ReturnType<typeof inlayHarness>) {
+    const route = h.route('get', '/api/inlays/references')
+    return async () => {
+        const json = vi.fn(), status = vi.fn().mockReturnThis()
+        await route({}, { json, status })
+        return { status: status.mock.calls.at(-1)?.[0] ?? 200, body: json.mock.calls.at(-1)![0] }
+    }
 }
 test.each([true, false])('S6: cold chats count inlays from array and object cold bodies (array=%s)', array => {
     const messages = [{ data: '{{inlay::cold}} {{inlayed::cold}}' }]
@@ -163,19 +173,92 @@ test.each(['missing', 'corrupt'])('S6: unreadable cold chat fails the entire del
 
 test('S6: existing archive metadata with empty counts is corrected by scanning its cold payload, and failures reject the route', async () => {
     let broken = false
+    const stored = new Map<string, any>()
     const h = inlayHarness(() => { if (broken) throw new Error('bad gzip'); return { coldData: [{ data: '{{inlay::archived-cold}}' }] } }, {
         checkAuth: async () => true, queueStorageOperation: fn => fn(), ensureChatStore: async () => {}, fullChatStore: new Map(),
         listArchiveMetas: () => [{ chaId: 'c', archivedAt: 1, inlayRefs: {} }], archiveRowId, logger: logger(),
         decodeArchivePayload: async () => ({ payload: { character: { chats: [{ message: [{ data: coldHeader + 'key' }] }] } } }),
+        archiveMetaKey, kvSet: (key: string, value: Buffer) => stored.set(key, JSON.parse(value.toString())),
     })
     const json = vi.fn(), status = vi.fn().mockReturnThis(), res = { json, status }
     const route = h.route('get', '/api/inlays/references')
     await route({}, res)
     expect(json.mock.calls[0][0].refCounts).toEqual({ 'archived-cold': 1 })
+    // The row now says it has a cold chat, so it keeps being read every scan.
+    expect(stored.get('archive-meta/c/1')).toMatchObject({ coldStorageKeys: ['key'], inlayRefs: { 'archived-cold': 1 }, inlayRefsVersion: INLAY_REFS_VERSION })
     broken = true
     await route({}, res)
     expect(status).toHaveBeenLastCalledWith(500)
     expect(json.mock.calls.at(-1)![0].error).toContain('Cold chat inlay references could not be read')
+})
+
+test('S6: inlays kept in other swipes and chat variables count, including the variables of a cold chat', () => {
+    const h = inlayHarness(key => ({ coldData: key === 'obj'
+        ? { message: [{ data: 'cold {{inlay::cold-text}}', swipes: ['{{inlay::cold-swipe}}'] }], scriptstate: { $img: '{{inlay::cold-var}}' } }
+        : [{ data: '{{inlayed::array-cold}}' }] }))
+    const counts = Object.create(null)
+    const messages = h.fn('addInlayRefCounts')(counts, [
+        { scriptstate: { $img: '{{inlay::live-var}}', $n: 3 }, message: [
+            { data: 'shown {{inlay::live-text}}', swipes: ['old {{inlay::live-swipe}}', 'shown {{inlay::live-text}}'] },
+        ] },
+        // A cold chat's own variables are replaced by the cold entry's on restore.
+        { scriptstate: { $img: '{{inlay::stale-var}}' }, message: [{ data: coldHeader + 'obj' }] },
+        // An array cold body has no variables; the chat keeps its own.
+        { scriptstate: { $img: '{{inlay::kept-var}}' }, message: [{ data: coldHeader + 'arr' }] },
+    ])
+    expect(messages).toBe(3)
+    expect({ ...counts }).toEqual({
+        'live-var': 1, 'live-text': 2, 'live-swipe': 1,
+        'cold-var': 1, 'cold-text': 1, 'cold-swipe': 1,
+        'kept-var': 1, 'array-cold': 1,
+    })
+})
+
+test('S6: a row from before cold-chat tracking is read once, recorded, and then served from the index', async () => {
+    const rows = new Map<string, any>([['archive-meta/c/1', { chaId: 'c', archivedAt: 1, inlayRefs: { 'only-text': 1 } }]])
+    const decode = vi.fn(async () => ({ payload: { character: { chats: [
+        { scriptstate: { $v: '{{inlay::in-var}}' }, message: [{ data: '{{inlay::only-text}}', swipes: ['{{inlay::in-swipe}}'] }] },
+    ] } } }))
+    const h = inlayHarness(() => { throw new Error('no cold chats here') }, {
+        checkAuth: async () => true, queueStorageOperation: fn => fn(), ensureChatStore: async () => {}, fullChatStore: new Map(),
+        listArchiveMetas: () => Array.from(rows.values()), archiveRowId, logger: logger(), decodeArchivePayload: decode,
+        archiveMetaKey, kvSet: (key: string, value: Buffer) => rows.set(key, JSON.parse(value.toString())),
+    })
+    const scan = scanRoute(h)
+    const expected = { 'only-text': 1, 'in-swipe': 1, 'in-var': 1 }
+    expect((await scan()).body.refCounts).toEqual(expected)
+    expect(rows.get('archive-meta/c/1')).toEqual({ chaId: 'c', archivedAt: 1, coldStorageKeys: [], inlayRefs: expected, inlayRefsVersion: INLAY_REFS_VERSION })
+    expect(decode).toHaveBeenCalledOnce()
+    expect((await scan()).body.refCounts).toEqual(expected)
+    expect(decode).toHaveBeenCalledOnce()
+})
+
+test('S6: a row without cold chats counted by the old scanner is counted again once; an unreadable payload keeps its old counts', async () => {
+    const rows = new Map<string, any>([['archive-meta/c/1', { chaId: 'c', archivedAt: 1, coldStorageKeys: [], inlayRefs: { 'only-text': 1 } }]])
+    let unreadable = true
+    const decode = vi.fn(async () => {
+        if (unreadable) throw new Error('payload damaged')
+        return { payload: { character: { chats: [{ message: [{ data: '{{inlay::only-text}}', swipes: ['{{inlay::in-swipe}}'] }] }] } } }
+    })
+    const log = logger()
+    const h = inlayHarness(() => null, {
+        checkAuth: async () => true, queueStorageOperation: fn => fn(), ensureChatStore: async () => {}, fullChatStore: new Map(),
+        listArchiveMetas: () => Array.from(rows.values()), archiveRowId, logger: log, decodeArchivePayload: decode,
+        archiveMetaKey, kvSet: (key: string, value: Buffer) => rows.set(key, JSON.parse(value.toString())),
+    })
+    const scan = scanRoute(h)
+    const kept = await scan()
+    expect(kept.status).toBe(200)
+    expect(kept.body.refCounts).toEqual({ 'only-text': 1 })
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('kept its old inlay counts'))
+    expect(rows.get('archive-meta/c/1').inlayRefsVersion).toBeUndefined()
+
+    unreadable = false
+    expect((await scan()).body.refCounts).toEqual({ 'only-text': 1, 'in-swipe': 1 })
+    expect(rows.get('archive-meta/c/1')).toMatchObject({ coldStorageKeys: [], inlayRefsVersion: INLAY_REFS_VERSION })
+    expect(decode).toHaveBeenCalledTimes(2)
+    await scan()
+    expect(decode).toHaveBeenCalledTimes(2)
 })
 
 
@@ -197,7 +280,7 @@ test('S6: an unreadable cold body does not block archiving, but the following re
     })
     for (const name of ['archiveInlayRefCounts', 'jsonLength', 'buildArchivedCharacterStub', 'writeArchiveRow']) vm.runInContext(functionText(name), h.ctx)
     expect(await h.fn('writeArchiveRow')({ characters: [char] }, 'cold')).toMatchObject({ ok: true, stub: { chaId: 'cold' } })
-    expect(meta).toMatchObject({ inlayRefs: null, coldStorageKeys: ['lost'] })
+    expect(meta).toMatchObject({ inlayRefs: null, coldStorageKeys: ['lost'], inlayRefsVersion: INLAY_REFS_VERSION })
     expect(log.warn).toHaveBeenCalledOnce()
     const json = vi.fn(), status = vi.fn().mockReturnThis()
     await h.route('get', '/api/inlays/references')({}, { json, status })

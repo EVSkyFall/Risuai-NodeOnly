@@ -1,9 +1,11 @@
 import fc from 'fast-check'
-import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { InlayAsset } from '../inlays'
 import { NodeStorage } from '../../../storage/nodeStorage'
 import {
+    createInlayFromData,
     getInlayAsset,
+    getInlayAssetForPlugin,
     getInlayAssetBlob,
     getInlayAssetBlobFromStorage,
     getCharacterChatIndex,
@@ -13,8 +15,10 @@ import {
     listInlayAssets,
     listInlayExplorerItems,
     postInlayAsset,
+    reencodeImage,
     repairInlayAssetRecords,
     removeInlayAsset,
+    scanLocalInlayReferences,
     setInlayAsset,
     writeInlayImageBytes,
     writeInlayImage,
@@ -143,7 +147,6 @@ beforeEach(() => {
     __resetInlayStorageForTest()
 })
 
-
 test.each(['metadata', 'serialization'])('Stop during inlay %s writes no asset, info or metadata', async phase => {
     const controller = new AbortController()
     let release!: () => void
@@ -196,6 +199,32 @@ test.each(['inlay/', 'inlay_info/'])('Stop after %s write skips all subsequent w
         )
     } finally {
         write.mockRestore()
+    }
+})
+
+test('plugin reads expose the original time without inventing dates for older inlays', async () => {
+    const asset: InlayAsset = { data: '{}', ext: 'json', type: 'signature', name: 'signature' }
+    await setInlayAsset('stamp', asset)
+    const created = (await getInlayMeta('stamp'))!.createdAt
+    expect(created).toBeGreaterThan(0)
+    expect(await getInlayAssetForPlugin('stamp')).toMatchObject({ ...asset, created })
+    nodeStorageMap.delete('inlay_meta/stamp')
+    expect(await getInlayAssetForPlugin('stamp')).not.toHaveProperty('created')
+    expect(await getInlayAssetForPlugin('missing')).toBeNull()
+})
+
+test('plugin reads keep the first creation time when the inlay is rewritten later', async () => {
+    // A rewrite (the server's PNG to WebP conversion, a repair) gives the file a new mtime;
+    // the time a plugin sees still comes from inlay_meta.createdAt.
+    vi.useFakeTimers()
+    try {
+        vi.setSystemTime(1_000_000)
+        await setInlayAsset('rewritten', { data: '{}', ext: 'json', type: 'signature', name: 'first' })
+        vi.setSystemTime(9_000_000)
+        await setInlayAsset('rewritten', { data: '[]', ext: 'json', type: 'signature', name: 'second' })
+        expect(await getInlayAssetForPlugin('rewritten')).toMatchObject({ name: 'second', created: 1_000_000 })
+    } finally {
+        vi.useRealTimers()
     }
 })
 
@@ -498,13 +527,18 @@ describe('removeInlayAsset', () => {
 })
 
 describe('postInlayAsset', () => {
-    test('returns null when an uploaded image cannot be decoded', async () => {
+    test('rejects with a typed error when an uploaded image cannot be drawn', async () => {
+        // The attachment sender names the file and continues with the others (multisend).
         canvasMockState.context = null
 
         await expect(postInlayAsset({
             name: 'broken.png',
             data: new Uint8Array([0x00]),
-        })).resolves.toBeNull()
+        })).rejects.toMatchObject({
+            code: 'INLAY_CANVAS_CONTEXT_UNAVAILABLE',
+            name: 'InlayImageWriteError',
+        })
+        expect(nodeStorageMap.size).toBe(0)
     })
 
     test('stores audio asset and returns id', async () => {
@@ -594,11 +628,14 @@ describe('postInlayAsset', () => {
 })
 
 describe('writeInlayImage', () => {
-    test('rejects with a typed error when image loading fails and clears its timer', async () => {
+    test('rejects with a typed error when image loading fails and removes its listeners', async () => {
         vi.useFakeTimers()
         try {
+            const controller = new AbortController()
             const imgObj = makePendingImage()
-            const result = writeInlayImage(imgObj, { decodeTimeoutMs: 60_000 })
+            const removeImageListener = vi.spyOn(imgObj, 'removeEventListener')
+            const removeAbortListener = vi.spyOn(controller.signal, 'removeEventListener')
+            const result = writeInlayImage(imgObj, { signal: controller.signal })
             const rejection = expect(result).rejects.toMatchObject({
                 code: 'INLAY_IMAGE_LOAD_ERROR',
                 name: 'InlayImageWriteError',
@@ -608,26 +645,86 @@ describe('writeInlayImage', () => {
 
             await rejection
             expect(vi.getTimerCount()).toBe(0)
+            expect(removeImageListener.mock.calls.map(([type]) => type).sort()).toEqual(['error', 'load'])
+            expect(removeAbortListener).toHaveBeenCalledWith('abort', expect.any(Function))
+            expect(nodeStorageMap.size).toBe(0)
         } finally {
             vi.useRealTimers()
         }
     })
 
-    test('rejects with a typed error after the decode timeout without leaving a timer', async () => {
+    test('an abort during decode rejects at once and removes its listeners', async () => {
+        const controller = new AbortController()
+        const imgObj = makePendingImage()
+        const removeImageListener = vi.spyOn(imgObj, 'removeEventListener')
+        const removeAbortListener = vi.spyOn(controller.signal, 'removeEventListener')
+        let encode = false
+        const canvas = origCreateElement('canvas')
+        canvas.getContext = (() => fakeCtx) as any
+        canvas.toBlob = (() => { encode = true }) as any
+        vi.mocked(document.createElement).mockReturnValueOnce(canvas)
+
+        const result = writeInlayImage(imgObj, { signal: controller.signal })
+        controller.abort()
+
+        // No load or error is ever dispatched: the abort alone ends the wait.
+        await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+        expect(removeImageListener.mock.calls.map(([type]) => type).sort()).toEqual(['error', 'load'])
+        expect(removeAbortListener).toHaveBeenCalledWith('abort', expect.any(Function))
+        expect(encode).toBe(false)
+        expect(fakeCtx.drawImage).not.toHaveBeenCalled()
+        expect(nodeStorageMap.size).toBe(0)
+    })
+
+    test('a decode that never settles waits with no time limit and is ended only by abort', async () => {
         vi.useFakeTimers()
         try {
-            const result = writeInlayImage(makePendingImage(), { decodeTimeoutMs: 250 })
-            const rejection = expect(result).rejects.toMatchObject({
-                code: 'INLAY_IMAGE_DECODE_TIMEOUT',
-                name: 'InlayImageWriteError',
-            })
+            const controller = new AbortController()
+            let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+            const result = writeInlayImage(makePendingImage(), { signal: controller.signal })
+            const observed = result.then(
+                () => { outcome = 'resolved' },
+                (error) => {
+                    outcome = 'rejected'
+                    throw error
+                },
+            )
 
-            await vi.advanceTimersByTimeAsync(250)
-
-            await rejection
             expect(vi.getTimerCount()).toBe(0)
+            await vi.advanceTimersByTimeAsync(30 * 24 * 60 * 60 * 1000)
+            expect(outcome).toBe('pending')
+
+            controller.abort()
+            await expect(observed).rejects.toMatchObject({ name: 'AbortError' })
+            expect(outcome).toBe('rejected')
+            expect(vi.getTimerCount()).toBe(0)
+            expect(nodeStorageMap.size).toBe(0)
         } finally {
             vi.useRealTimers()
+        }
+    })
+
+    test('removes its abort listener once the image has loaded', async () => {
+        const controller = new AbortController()
+        const imgObj = makePendingImage(30, 20)
+        const removeAbortListener = vi.spyOn(controller.signal, 'removeEventListener')
+        let release: (() => void) | undefined
+        const lookup = vi.spyOn(NodeStorage.prototype, 'getItem').mockImplementationOnce(() => new Promise(resolve => {
+            release = () => resolve(null)
+        }))
+        try {
+            const result = writeInlayImage(imgObj, { id: 'decoded-then-stopped', signal: controller.signal })
+            imgObj.dispatchEvent(new Event('load'))
+            await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+            expect(removeAbortListener).toHaveBeenCalledWith('abort', expect.any(Function))
+            expect(fakeCtx.drawImage).toHaveBeenCalledTimes(1)
+            // After the decode, Stop is seen at the storage checkpoints as before.
+            controller.abort()
+            release!()
+            await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+            expect(nodeStorageMap.size).toBe(0)
+        } finally {
+            lookup.mockRestore()
         }
     })
 
@@ -986,6 +1083,159 @@ describe('inlay asset integrity', () => {
         expect(nodeStorageMap.has('inlay_meta/missing-id')).toBe(true)
     })
 })
+
+describe('createInlayFromData', () => {
+    // happy-dom does not load images, so load/error never fire naturally. writeInlayImage
+    // listens with addEventListener and checks complete/naturalWidth, so the fake does too.
+    class FakeImage extends EventTarget {
+        width = 200
+        height = 100
+        #src = ''
+        #state: 'pending' | 'loaded' | 'broken' = 'pending'
+        get complete() {
+            return this.#state !== 'pending'
+        }
+        get naturalWidth() {
+            return this.#state === 'loaded' ? this.width : 0
+        }
+        get naturalHeight() {
+            return this.#state === 'loaded' ? this.height : 0
+        }
+        get src() {
+            return this.#src
+        }
+        set src(value: string) {
+            this.#src = value
+            queueMicrotask(() => {
+                this.#state = value.includes('bad-image') ? 'broken' : 'loaded'
+                this.dispatchEvent(new Event(this.#state === 'broken' ? 'error' : 'load'))
+            })
+        }
+    }
+
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+
+    beforeEach(() => {
+        vi.stubGlobal('Image', FakeImage)
+        URL.createObjectURL = vi.fn(() => 'blob:fake-url')
+        URL.revokeObjectURL = vi.fn()
+    })
+
+    afterEach(() => {
+        vi.unstubAllGlobals()
+        URL.createObjectURL = origCreateObjectURL
+        URL.revokeObjectURL = origRevokeObjectURL
+    })
+
+    test('a broken attachment rejects and releases its URL instead of waiting forever', async () => {
+        vi.mocked(URL.createObjectURL).mockReturnValue('blob:bad-image')
+        await expect(postInlayAsset({ name: 'broken.png', data: new Uint8Array([1]) })).rejects.toMatchObject({
+            name: 'InlayImageWriteError',
+            code: 'INLAY_IMAGE_LOAD_ERROR',
+        })
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:bad-image')
+        expect(nodeStorageMap.size).toBe(0)
+    }, 1000)
+
+    test('an attachment keeps its filename and releases its URL after encoding', async () => {
+        const id = await postInlayAsset({ name: 'photo.webp', data: new Uint8Array([1]) })
+        expect(await getInlayAssetBlob(id!)).toMatchObject({ name: 'photo.webp', type: 'image' })
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
+    })
+
+    test('failed export image conversion also releases the blob', async () => {
+        vi.stubGlobal('Image', class { async decode() { throw new Error('bad bytes') } })
+        await expect(reencodeImage(new Uint8Array([1]))).rejects.toThrow('bad bytes')
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
+    })
+
+    test('creates an image inlay from a data URI string', async () => {
+        const result = await createInlayFromData('data:image/png;base64,aGVsbG8=')
+
+        expect(result).toBe('test-uuid-1234')
+        const stored = await getInlayAssetBlob('test-uuid-1234')
+        expect(stored).toMatchObject({
+            data: expect.any(Blob),
+            // Written as WebP unless inlayImageLossless is on. The fork's server also converts a
+            // lossless PNG inlay to WebP after 30 days, so a plugin must not rely on ext staying fixed.
+            ext: 'webp',
+            name: 'test-uuid-1234',
+            type: 'image',
+        })
+    })
+
+    test('creates an image inlay from raw bytes and revokes the object URL', async () => {
+        const pngSignature = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+        const result = await createInlayFromData(pngSignature, 'gen.png')
+
+        expect(result).toBe('test-uuid-1234')
+        expect(URL.createObjectURL).toHaveBeenCalledOnce()
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
+        const stored = await getInlayAssetBlob('test-uuid-1234')
+        expect(stored).toMatchObject({
+            name: 'gen.png',
+            type: 'image',
+        })
+    })
+
+    test('rejects and revokes the object URL when raw bytes cannot be decoded', async () => {
+        vi.mocked(URL.createObjectURL).mockReturnValue('blob:bad-image')
+
+        await expect(createInlayFromData(new Uint8Array([0x00, 0x01]))).rejects.toMatchObject({
+            name: 'InlayImageWriteError',
+            code: 'INLAY_IMAGE_LOAD_ERROR',
+        })
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:bad-image')
+        expect(nodeStorageMap.size).toBe(0)
+    })
+
+    test('rejects instead of hanging when the image cannot be decoded', async () => {
+        await expect(createInlayFromData('data:bad-image')).rejects.toMatchObject({
+            name: 'InlayImageWriteError',
+            code: 'INLAY_IMAGE_LOAD_ERROR',
+        })
+        expect(nodeStorageMap.size).toBe(0)
+    })
+
+    test('rejects strings that are not data URIs', async () => {
+        await expect(createInlayFromData('https://example.com/x.png')).rejects.toThrow(
+            /must be an image data URI/,
+        )
+        expect(nodeStorageMap.size).toBe(0)
+    })
+
+    test('rejects and revokes the object URL when drawing the image throws', async () => {
+        fakeCtx.drawImage.mockImplementationOnce(() => {
+            throw new Error('draw failed')
+        })
+
+        await expect(createInlayFromData(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).rejects.toMatchObject({
+            name: 'InlayImageWriteError',
+            code: 'INLAY_CANVAS_DRAW_FAILED',
+            cause: expect.objectContaining({ message: 'draw failed' }),
+        })
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:fake-url')
+        expect(nodeStorageMap.size).toBe(0)
+    })
+
+    test('rejects when the canvas has no 2D context', async () => {
+        vi.mocked(document.createElement).mockImplementationOnce((tag: string, options?: any) => {
+            const el = origCreateElement(tag, options)
+            if (tag === 'canvas') {
+                ;(el as HTMLCanvasElement).getContext = (() => null) as any
+            }
+            return el
+        })
+
+        await expect(createInlayFromData('data:image/png;base64,aGVsbG8=')).rejects.toMatchObject({
+            name: 'InlayImageWriteError',
+            code: 'INLAY_CANVAS_CONTEXT_UNAVAILABLE',
+        })
+        expect(nodeStorageMap.size).toBe(0)
+    })
+})
+
 // These properties run 100 samples with two asynchronous FileReader conversions
 // each. Allow slower Windows timers without reducing the sample coverage.
 const blobPropertyTestTimeout = 15_000
@@ -1054,7 +1304,6 @@ describe('set -> remove -> get', () => {
     }, blobPropertyTestTimeout)
 })
 
-
 test.each(['decode', 'encode'])('Stop during inlay %s prevents storage writes', async phase => {
     const controller = new AbortController()
     const image = phase === 'decode' ? makePendingImage() : makeImage(1, 1)
@@ -1073,4 +1322,25 @@ test.each(['decode', 'encode'])('Stop during inlay %s prevents storage writes', 
     await rejected
     if (phase === 'decode') expect(toBlob).not.toHaveBeenCalled()
     expect(nodeStorageMap.size).toBe(0)
+})
+
+describe('scanLocalInlayReferences', () => {
+    test('counts the other swipes and script variables of a chat', () => {
+        getDatabaseMock.mockReturnValue({
+            characters: [{
+                chats: [{
+                    scriptstate: { $img: '{{inlay::from-var}}', $count: 3 },
+                    message: [{
+                        role: 'char',
+                        data: 'shown {{inlay::shown}}',
+                        swipes: ['older {{inlayed::from-swipe}}', 'shown {{inlay::shown}}'],
+                        swipeId: 1,
+                    }],
+                }],
+            }],
+        })
+        const { refCounts, totalMessages } = scanLocalInlayReferences()
+        for (const id of ['shown', 'from-swipe', 'from-var']) expect(refCounts[id]).toBeGreaterThan(0)
+        expect(totalMessages).toBe(1)
+    })
 })

@@ -235,7 +235,6 @@ async function requestChatDataInner(arg:requestDataArgument, model:ModelModeExte
 
     for(let fallbackIndex=0;fallbackIndex<fallBackModels.length;fallbackIndex++){
         let trys = 0
-        arg.formated = safeStructuredClone(originalFormated)
 
         if(fallbackIndex !== 0 && !fallBackModels[fallbackIndex]){
             continue
@@ -250,6 +249,9 @@ async function requestChatDataInner(arg:requestDataArgument, model:ModelModeExte
                 }
             }
     
+            // Replacers and triggers can mutate even nested message fields.
+            // Every retry and fallback must start from the unmodified prompt.
+            arg.formated = safeStructuredClone(originalFormated)
             // warn-level per-request health line (production drops console.log):
             // pins whether the send pipeline actually has hooks at call time —
             // registrations can exist at boot yet be empty here (2026-07-22).
@@ -287,12 +289,15 @@ async function requestChatDataInner(arg:requestDataArgument, model:ModelModeExte
                             displayData: JSON.stringify(arg.formated)
                         }), abortSignal)
 
-                        const got = JSON.parse(d.displayData)
-                        if(!got || !Array.isArray(got)){
-                            throw new Error('Invalid return')
+                        // null: the character and modules have no request trigger.
+                        if(d){
+                            const got = JSON.parse(d.displayData)
+                            if(!got || !Array.isArray(got)){
+                                throw new Error('Invalid return')
+                            }
+                            arg.formated = got
+                            console.log('Trigger time', performance.now() - perf)
                         }
-                        arg.formated = got
-                        console.log('Trigger time', performance.now() - perf)
                     }
                 }
                 catch(e){
@@ -1044,11 +1049,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     else if (preset.keepFirstSystemPrompt) presetFlags.push(LLMFlags.hasFirstSystemPrompt)
     if (preset.alternateRole) presetFlags.push(LLMFlags.requiresAlternateRole)
     if (preset.startWithUserInput) presetFlags.push(LLMFlags.mustStartWithUserInput)
-    // reformater mutates its input in place (requiresAlternateRole appends merged
-    // content onto the first message of a run). The preset path returns before the
-    // classic clone at ~405, and the retry loop (while(true)) only re-clones per
-    // fallback model, so mutating arg.formated directly would re-merge on every retry
-    // (A,B → A\nB → A\nB\nB). Clone first, matching the classic path's safeStructuredClone.
+    // Keep the preset formatter isolated from caller-owned messages, as on the classic path.
     // Also guarded: reformater runs outside the request try below, so a throw returns
     // a graceful fail instead of propagating (mirrors the previewBody/request catches).
     try {

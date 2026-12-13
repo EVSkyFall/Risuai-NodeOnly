@@ -182,11 +182,19 @@ async function processCommand(command:string, pipe:string, signal?: AbortSignal,
                 const ownsParent = inputGenerationId && parent?.generationId === inputGenerationId
                     && signal && parent.abortController?.signal === signal
                 if (ownsParent) endGeneration(key, { keepPendingAbort: true })
-                await raceAbort(() => sendChat(-1, { signal }), signal)
-                if (!parent || ownsParent) endGeneration(key, { keepPendingAbort: !!ownsParent })
-                if (ownsParent) {
-                    registerAbort(key, parent.abortController)
-                    startGeneration(key, parent.generationId)
+                try {
+                    await raceAbort(() => sendChat(-1, { signal }), signal)
+                } finally {
+                    // sendChat leaves its generation entry for the caller to release;
+                    // a send that throws must release it too, or later sends stay
+                    // blocked until Stop.
+                    if (!parent || ownsParent) endGeneration(key, { keepPendingAbort: !!ownsParent })
+                    // After Stop the parent's owner ends it, and its handler can run
+                    // before this one; restoring it then would lock the chat.
+                    if (ownsParent && !signal?.aborted) {
+                        registerAbort(key, parent.abortController)
+                        startGeneration(key, parent.generationId)
+                    }
                 }
             }
             return ''

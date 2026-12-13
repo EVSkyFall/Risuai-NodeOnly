@@ -23,6 +23,8 @@ export interface ServerHandle {
   getOutput: () => { stdout: string; stderr: string }
   /** Stop the child without deleting its working directory. */
   stop: (signal?: NodeJS.Signals) => Promise<void>
+  /** The server process, for tests that signal it directly. */
+  child: ChildProcess
   /** Kill the server and clean up the temp directory. */
   cleanup: () => Promise<void>
 }
@@ -56,6 +58,8 @@ export interface SpawnServerOptions {
    * Receives the absolute path to the `save/` dir.
    */
   seedSave?: (saveDir: string) => Promise<void>
+  /** Open an IPC channel to the server process (`child.send`), e.g. for a test preload. */
+  ipc?: boolean
 }
 
 export async function spawnServer(opts: SpawnServerOptions = {}): Promise<ServerHandle> {
@@ -75,7 +79,7 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
     {
       cwd: tempDir,
       env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...opts.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: opts.ipc ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     },
   )
   if (child.pid === undefined) throw new Error('Spawned server has no process id')
@@ -140,5 +144,5 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
   }
 
   const getOutput = () => ({ stdout: stdoutBuf, stderr: stderrBuf })
-  return { port, password: TEST_PASSWORD, cwd: tempDir, pid: child.pid, getOutput, stop, cleanup }
+  return { port, password: TEST_PASSWORD, cwd: tempDir, pid: child.pid, getOutput, stop, child, cleanup }
 }

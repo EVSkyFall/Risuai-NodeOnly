@@ -3,6 +3,7 @@ import type { ChatFetchResult, ChatSaveOptions, ChatSaveOutcome } from './chatDe
 import type { DurableChatSaveResult } from './nodeStorage'
 import { chatFingerprints, sameFingerprintList } from './chatFingerprint'
 import { reissueMessageIdsWithMap } from '../chatClone'
+import { isNoAnswer } from './requestErrors'
 
 // Chat content sync between tabs and devices.
 //
@@ -358,7 +359,10 @@ export function createChatSync(env: ChatSyncEnv) {
                 divert.attempts.clear()
                 return divert
             }
-        } catch {
+        } catch (error) {
+            // No answer says nothing about who wrote: a new id would put this
+            // tab's content into one more chat. Try again later instead.
+            if (isNoAnswer(error)) throw error
             // fall through: a new id always works
         }
         const fresh = newDivert(chaId, chatId, name)
@@ -452,7 +456,9 @@ export function createChatSync(env: ChatSyncEnv) {
                 try {
                     const fetched = await env.fetchChat(chaId, live.index, chatId)
                     if (fetched.kind === 'ok') original = { chat: fetched.chat, revision: fetched.revision }
-                } catch {
+                } catch (error) {
+                    // No answer is not "absent": the pass is tried again.
+                    if (isNoAnswer(error)) throw error
                     original = null
                 }
             }

@@ -104,6 +104,8 @@
  * `data` is a base64 data-URI string (e.g. `"data:image/png;base64,iVBORw0..."`).
  */
 interface InlayAssetForPlugin {
+    /** Creation timestamp in milliseconds since the Unix epoch */
+    created?: number;
     /** Base64 data-URI string (`data:<mime>;base64,...`) */
     data: string;
     /** File extension without leading dot (e.g. `"png"`, `"webp"`, `"mp3"`) */
@@ -1955,6 +1957,7 @@ interface RisuaiPluginAPI {
 
     /**
      * Sets the current character
+     * Requires the `dbWrite` permission (see `requestPluginPermission`).
      * @param character - Character object to set
      *
      * @example
@@ -1973,6 +1976,7 @@ interface RisuaiPluginAPI {
 
     /**
      * @deprecated Use setCharacter() instead
+     * Requires the `dbWrite` permission (see `requestPluginPermission`).
      */
     setChar(character: any): Promise<void>;
 
@@ -1986,6 +1990,7 @@ interface RisuaiPluginAPI {
 
     /**
      * Saves a character at a specific index
+     * Requires the `dbWrite` permission (see `requestPluginPermission`).
      * @param index - Character index
      * @param character - Character object to save
      */
@@ -2051,6 +2056,7 @@ interface RisuaiPluginAPI {
      * Rejects a placeholder chat (`_placeholder: true`, see `getChatFromIndex`)
      * since it has no messages; read the chat with `getChatFromIndex` first.
      * A chat other than the open one is saved to the server before resolving.
+     * Requires the `dbWrite` permission (see `requestPluginPermission`).
      * @param characterIndex - Character index
      * @param chatIndex - Chat index
      * @param chat - Chat object to save
@@ -2160,6 +2166,8 @@ interface RisuaiPluginAPI {
 
     /**
      * Gets the database with limited access
+     * Requires the `db` permission, which covers reading only; writing back with
+     * `setDatabase` / `setDatabaseLite` needs `dbWrite` as well.
      * @param includeOnly - Array of keys to include or 'all' for every allowed and read-only key. defaults to 'all'.
      * @returns DatabaseSubset object (limited to allowed and read-only keys) or null if consent not given
      *
@@ -2194,6 +2202,7 @@ interface RisuaiPluginAPI {
     /**
      * Sets the database (lightweight save)
      * The `plugins` property is ignored.
+     * Requires the `dbWrite` permission (see `requestPluginPermission`).
      * @param db - DatabaseSubset object to save, excluding `plugins`
      */
     setDatabaseLite(db: Omit<DatabaseSubset, 'plugins'>): Promise<void>;
@@ -2202,6 +2211,7 @@ interface RisuaiPluginAPI {
      * Sets the database (full save with sync)
      * In `plugins`, only API 3.0 plugins that are new or whose script changed are applied,
      * each after the user confirms. Removing, reordering, enabling or disabling plugins is ignored.
+     * Requires the `dbWrite` permission (see `requestPluginPermission`).
      * @param db - DatabaseSubset object to save
      */
     setDatabase(db: DatabaseSubset): Promise<void>;
@@ -2261,8 +2271,7 @@ interface RisuaiPluginAPI {
      * Count tokens for a text using Risuai's internal tokenizer pipeline.
      *
      * Defaults to the tokenizer of the user's currently active model. Counting is
-     * local; Claude models use the bundled tokenizer scaled by the host's
-     * per-language correction factors.
+     * local; Claude models use the bundled claude.json tokenizer.
      *
      * @param text - Text to tokenize
      * @param options - Optional overrides
@@ -2490,7 +2499,7 @@ interface RisuaiPluginAPI {
      * ```typescript
      * await risuai.addTTSPreprocessor(async (ctx) => {
      *   if (ctx.ttsMode !== 'openai') return;
-     *   return { text: ctx.text.replace(/\*(.*?)\*/g, '') };
+     *   return { text: ctx.text.replace(/\*(.*?)[*]/g, '') };
      * });
      * ```
      */
@@ -2759,6 +2768,34 @@ interface RisuaiPluginAPI {
      */
     saveAsset(data: any): Promise<string>;
 
+    /**
+     * Creates an inlay from image data, embeddable in chat messages via the
+     * `{{inlay::id}}` syntax. Unlike `saveAsset`, inlays live in inlay storage
+     * rather than the character card, so generating many images does not grow
+     * the card. The image is re-encoded (animated GIF/WEBP keep only the first
+     * frame) and downscaled to fit 1024x1024 total pixels, matching the built-in
+     * image generation inlays. It is stored as WebP, or as PNG when the user turns
+     * on "Save Inlay Images as Lossless"; on this server a lossless PNG inlay is
+     * converted to WebP after 30 days, so do not rely on its `ext` or bytes staying
+     * the same.
+     *
+     * @param data - Image bytes (JPEG, PNG, GIF, WEBP, ...) as a Uint8Array, or
+     * an image data URI string. Remote URLs are rejected — fetch them with
+     * `nativeFetch` and pass the bytes. The bytes are copied to the host, so the
+     * Uint8Array stays usable after the call.
+     * @param options - `name` sets the display name in the inlay explorer; defaults to the id.
+     * @returns The inlay id; insert `{{inlay::<id>}}` into a message to render it.
+     * `null` if the user denies the inlay permission.
+     * @throws Error if the data is not decodable image data, or the string is not a data URI.
+     *
+     * @example
+     * ```typescript
+     * const id = await risuai.createInlay(imageBytes, { name: 'generated.png' });
+     * // then insert `{{inlay::${id}}}` into a chat message
+     * ```
+     */
+    createInlay(data: Uint8Array | string, options?: { name?: string }): Promise<string | null>;
+
     // ========== Plugin Management ==========
 
     /**
@@ -2800,8 +2837,30 @@ interface RisuaiPluginAPI {
     }>
 
     /**
-     * Requests permission for a specific action
-     * @param permission - Permission string (e.g. 'fetchLogs'|'db'|'mainDom')
+     * Requests permission for a specific action, asking the user when needed.
+     *
+     * Permissions: `fetchLogs` (getFetchLogs), `db` (getDatabase; reading only),
+     * `dbWrite` (setDatabase, setDatabaseLite, setCharacter, setChar,
+     * setCharacterToIndex, setChatToIndex), `mainDom` (getRootDocument), `replacer`
+     * (addRisuReplacer, addRisuChatListener, registerBodyIntercepter), `provider`
+     * (running a provider added with addProvider), `sendChat` (sendChat) and `inlay`
+     * (readInlay, createInlay). The APIs ask by themselves; requesting up front only
+     * moves the question to a moment the plugin chooses.
+     *
+     * A "No" to `db`, `dbWrite`, `replacer`, `provider` or `inlay` is asked again the next
+     * time; a "No" to `fetchLogs`, `mainDom` or `sendChat` is kept until the user resets
+     * the plugin's permissions. Exception: `registerBodyIntercepter` does not ask again
+     * after any earlier "No" to `replacer` and returns null until the user allows it or
+     * resets the plugin's permissions. "Block" set in Settings > Plugins is never asked again.
+     * An unknown permission name returns false without asking.
+     *
+     * `dbWrite`: a declined write is skipped and resolves without an error. A write that
+     * had to wait for the dialog is applied after the user allows it, unless a chat it
+     * would replace changed while the dialog was open (a reply arrived, a message was
+     * edited or added, or the chat or its character moved or was removed); then that one
+     * call rejects with an error, and the plugin should read the data again and retry.
+     * Plugins installed when PocketRisu added `dbWrite` start with it allowed.
+     * @param permission - One of the permission names above
      * @returns True if permission granted, false otherwise
      */
     requestPluginPermission(permission: string): Promise<boolean>;

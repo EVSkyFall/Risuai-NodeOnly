@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { AWAIT_PARSED_DOCUMENT, GUEST_BRIDGE_SCRIPT, guestDocument, SandboxHost } from './factory'
+import { runInNewContext } from 'node:vm'
+import { AWAIT_PARSED_DOCUMENT, GUEST_BRIDGE_SCRIPT, guestDocument, rootMethodNames, SandboxHost } from './factory'
 
 // collectTransferables() checks `instanceof ImageBitmap`, which happy-dom lacks.
 if (typeof ImageBitmap === 'undefined') vi.stubGlobal('ImageBitmap', class {})
@@ -32,7 +33,7 @@ describe('guestDocument', () => {
     }
 
     test('the bridge stays the first script after a plugin appends scripts to <head>', () => {
-        const doc = new DOMParser().parseFromString(guestDocument('default-src none', 'n0', 'pluginCode()'), 'text/html')
+        const doc = new DOMParser().parseFromString(guestDocument('default-src none', 'n0', 'pluginCode()', ['pluginMethod']), 'text/html')
         expect(cpmSeesBridge(doc)).toBe(true)
 
         // CPM runs each sub-plugin as a <script> appended to <head>, before its check.
@@ -52,7 +53,7 @@ describe('guestDocument', () => {
     })
 
     test('plugin code starts after the whole bridge and the parser wait', () => {
-        const script = new DOMParser().parseFromString(guestDocument('c', 'n', 'pluginCode()'), 'text/html').querySelector('script')!.textContent!
+        const script = new DOMParser().parseFromString(guestDocument('c', 'n', 'pluginCode()', ['pluginMethod']), 'text/html').querySelector('script')!.textContent!
         expect(() => new Function(script)).not.toThrow()
         const bridgeEnd = script.indexOf(GUEST_BRIDGE_SCRIPT) + GUEST_BRIDGE_SCRIPT.length
         expect(bridgeEnd).toBeGreaterThan(GUEST_BRIDGE_SCRIPT.length - 1)
@@ -89,6 +90,74 @@ describe('guestDocument', () => {
         await loading.done
         expect(loading.ran).toBe(1)
     })
+})
+
+// upstream 25d96dcd, run against the fork's bridge (first <script> in <head>).
+test('a guest can detect optional root methods without breaking available methods', async () => {
+    const methods = {
+        _getPropertiesForInitialization: () => ({ list: ['version'], version: '3' }),
+        _getAliases: () => ({}),
+        available: () => 'called',
+        notAMethod: 'value',
+    }
+    const iframe = document.createElement('iframe')
+    const host = new SandboxHost(methods)
+    const unload = host.run(iframe, `
+        window.result = {
+            available: typeof window.risuai.available,
+            optional: typeof window.risuai.optional,
+            inherited: typeof window.risuai.toString,
+            notAMethod: typeof window.risuai.notAMethod,
+            thenable: typeof window.risuai.then,
+            value: await window.risuai.available(),
+            version: window.risuai.version,
+        };
+        window.finish();
+    `)
+    try {
+        const script = new DOMParser().parseFromString(iframe.srcdoc, 'text/html').querySelector('script')?.textContent
+        expect(script).toContain(GUEST_BRIDGE_SCRIPT)
+        const callbacks: ((event: unknown) => Promise<void>)[] = []
+        const parent = {
+            postMessage(request: { type: string, reqId: string, method: string }) {
+                if (request?.type !== 'CALL_ROOT') return
+                const data = { type: 'RESPONSE', reqId: request.reqId, result: (methods as any)[request.method]() }
+                queueMicrotask(() => { for (const callback of callbacks) void callback({ source: parent, data, ports: [] }) })
+            },
+        }
+        const guest = {
+            parent,
+            addEventListener: (type: string, callback: (event: unknown) => Promise<void>) => { if (type === 'message') callbacks.push(callback) },
+            postMessage: () => {},
+            result: undefined,
+            finish: () => {},
+        }
+        const finished = new Promise<void>(resolve => { guest.finish = resolve })
+        runInNewContext(script!, {
+            window: guest, document: { querySelector: () => null },
+            console: { log: () => {}, error: () => {}, warn: () => {} },
+            MessagePort, MessageChannel, ImageBitmap, ReadableStream, AbortController, AbortSignal,
+            queueMicrotask, setTimeout, clearTimeout,
+        })
+        await finished
+        expect(guest.result).toEqual({
+            available: 'function', optional: 'undefined', inherited: 'undefined', notAMethod: 'undefined',
+            thenable: 'undefined', value: 'called', version: '3',
+        })
+    } finally {
+        unload()
+    }
+})
+
+test('the guest document lists exactly the API object\'s functions', () => {
+    expect(rootMethodNames({ a: () => 1, b: 2, c: async () => 3, d: null })).toEqual(['a', 'c'])
+    const doc = new DOMParser().parseFromString(guestDocument('c', 'n', 'pluginCode()', ['a', '</script><script>x']), 'text/html')
+    const scripts = doc.querySelectorAll('script')
+    expect(scripts).toHaveLength(1)
+    const script = scripts[0].textContent!
+    expect(script.indexOf('const availableRootMethods = new Set(')).toBeLessThan(script.indexOf(GUEST_BRIDGE_SCRIPT))
+    expect(new Function(`${script.slice(script.indexOf('const availableRootMethods'), script.indexOf(GUEST_BRIDGE_SCRIPT))}; return [...availableRootMethods]`)())
+        .toEqual(['a', '</script><script>x'])
 })
 
 describe('SandboxHost.terminate', () => {

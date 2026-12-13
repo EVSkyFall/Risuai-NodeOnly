@@ -215,7 +215,9 @@ describe('lite current context', () => {
 })
 
 describe('removed Anthropic count_tokens tokenizer mode', () => {
-    test('normalization drops the stored API key, model and toggle once and keeps the correction factors', async () => {
+    // The Claude correction factors were dropped too (the bundled claude.json
+    // counts on its own now); their stored values are left as they are, unused.
+    test('normalization drops the stored API key, model and toggle once and leaves other stored values alone', async () => {
         const data = {
             characters: [],
             claudeTokenizerAPIEnabled: true,

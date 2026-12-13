@@ -3,13 +3,16 @@ import { asBuffer } from 'src/ts/util';
 import { getChatVar, getChatVarOf, getGlobalChatVar, setChatVar, setChatVarOf } from "../parser/chatVar.svelte";
 import { hasher, type simpleCharacterArgument, risuChatParser } from "../parser/parser.svelte";
 import { LuaEngine, LuaFactory } from "wasmoon";
-import { getCurrentCharacter, getCurrentChat, getDatabase, setDatabase, type Chat, type character, type triggerscript } from "../storage/database.svelte";
+import luaWasmUrl from "wasmoon/dist/glue.wasm?url";
+import { getCurrentCharacter, getCurrentChat, getDatabase, setDatabase, type Chat, type character, type Message, type triggerscript } from "../storage/database.svelte";
 import { get } from "svelte/store";
 import { ReloadChatPointer, ReloadGUIPointer, selectedCharID } from "../stores.svelte";
 import { alertSelect, alertError, alertInput, alertNormal, alertConfirm } from "../alert";
 import { HypaProcesser } from "./memory/hypamemory";
-import { generateAIImage, type ImageGenerationOptions } from "./stableDiff";
-import { InlayImageWriteError, writeInlayImage, getInlayAsset } from "./files/inlays";
+import { generateAIImage, type ImageOrientation } from "./stableDiff";
+import { naiCharactersToIllustrationPrompt, normalizeNAICharacterList } from "./naiCharacterPrompts";
+import { isNaiV4ImageModel, isNaiV5ImageModel } from "./illustrationJobs/imagePromptMeasurement";
+import { writeInlayImage, getInlayAsset } from "./files/inlays";
 import type { OpenAIChat, MultiModal } from "./index.svelte";
 import { requestChatData, type StreamResponseChunk } from "./request/request";
 import { v4 } from "uuid";
@@ -283,13 +286,13 @@ async function runScriptedInner(code:string, arg: Parameters<typeof runScripted>
                 }
                 alertNormal(value)
             })
-            declareAPI('alertInput', (id:string, value:string) => {
+            declareAPI('alertInput', (id:string, value:string, defaultValue?:string) => {
                 const signal = ScriptingEngineState.signal
                 if (signal?.aborted) return
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                return raceAbort(() => alertInput(value), signal).catch(error => {
+                return raceAbort(() => alertInput(value, undefined, defaultValue), signal).catch(error => {
                     if (signal?.aborted) return
                     throw error
                 })
@@ -326,7 +329,8 @@ async function runScriptedInner(code:string, arg: Parameters<typeof runScripted>
                 const data = {
                     role: chat.role,
                     data: chat.data,
-                    time: chat.time ?? 0
+                    time: chat.time ?? 0,
+                    chatId: chat.chatId
                 }
                 return JSON.stringify(data)
             })
@@ -352,6 +356,7 @@ async function runScriptedInner(code:string, arg: Parameters<typeof runScripted>
                     role: v.role,
                     data: v.data,
                     time: v.time ?? 0,
+                    chatId: v.chatId,
                 })))
             })
 
@@ -431,7 +436,8 @@ async function runScriptedInner(code:string, arg: Parameters<typeof runScripted>
                     return {
                         role: v.role,
                         data: v.data,
-                        time: v.time ?? 0
+                        time: v.time ?? 0,
+                        chatId: v.chatId
                     }
                 }))
                 return data
@@ -465,13 +471,46 @@ async function runScriptedInner(code:string, arg: Parameters<typeof runScripted>
                 }
                 const realValue = JSON.parse(value)
                 const previousMessages = ScriptingEngineState.chat.message
+                // Messages are matched by chatId (upstream 61398d48a), so a script
+                // that reorders, inserts or deletes keeps each message's metadata.
+                // Scripts that rebuild the table as {role, data} without chatId
+                // kept their metadata by position before (86f2fe41f); that is kept
+                // only while the length is unchanged, since after an insert or a
+                // delete a position no longer names the same message.
+                const byChatId = new Map<string, Message>()
+                for(const message of previousMessages){
+                    if(message.chatId){
+                        byChatId.set(message.chatId, message)
+                    }
+                }
+                const claimed = new Set<Message>()
+                const matched = realValue.map((v) => {
+                    const original = v?.chatId ? byChatId.get(v.chatId) : undefined
+                    if(!original || claimed.has(original)){
+                        return undefined
+                    }
+                    claimed.add(original)
+                    return original
+                })
+                const sameLength = realValue.length === previousMessages.length
 
                 ScriptingEngineState.chat.message = realValue.map((v, index) => {
-                    return {
-                        ...previousMessages[index],
-                        role: v.role,
-                        data: v.data
+                    const role:'user'|'char' = v.role === 'user' ? 'user' : 'char'
+                    const data = v.data ?? ''
+                    let original = matched[index]
+                    if(!original && sameLength && !v?.chatId){
+                        const candidate = previousMessages[index]
+                        if(candidate && !claimed.has(candidate)){
+                            claimed.add(candidate)
+                            original = candidate
+                        }
                     }
+                    if(!original){
+                        return { role, data }
+                    }
+                    original.role = role
+                    original.data = data
+                    return original
                 })
             })
 
@@ -588,7 +627,7 @@ async function runScriptedInner(code:string, arg: Parameters<typeof runScripted>
                 }
             })
 
-            declareAPI('generateImage', async (id:string, value:string, negValue:string = '', options?:ImageGenerationOptions) => {
+            declareAPI('generateImage', async (id:string, value:string, negValue:string = '', options?:{ orientation?: ImageOrientation, characters?: unknown, use_coords?: unknown, name?: unknown }) => {
                 const signal = ScriptingEngineState.signal
                 if (signal?.aborted) return
                 if(!ScriptingLowLevelIds.has(id)){
@@ -599,26 +638,33 @@ async function runScriptedInner(code:string, arg: Parameters<typeof runScripted>
                     return 'Error: Image orientation must be landscape or portrait, received ' + orientation
                 }
                 try {
-                    const gen = await raceAbort(() => (generateAIImage(value, (ScriptingEngineState.char ?? char) as character, negValue, 'inlay', 'interactive', signal, { orientation })), signal)
+                    const characters = normalizeNAICharacterList(options?.characters)
+                    if(characters === null){
+                        console.warn('generateImage: options.characters is not a table; generating without character prompts')
+                    }
+                    // Only NovelAI V4 and later take per-character captions. Without
+                    // characters no illustration prompt is passed, so the request is
+                    // the plain generation it has always been.
+                    const db = getDatabase()
+                    const model = db.NAIImgModel ?? ''
+                    const illustrationPrompt = db.sdProvider === 'novelai' && (isNaiV4ImageModel(model) || isNaiV5ImageModel(model))
+                        ? naiCharactersToIllustrationPrompt(value, negValue, characters ?? [], options?.use_coords)
+                        : undefined
+                    const imageOptions = illustrationPrompt ? { orientation, illustrationPrompt } : { orientation }
+                    const gen = await raceAbort(() => (generateAIImage(value, (ScriptingEngineState.char ?? char) as character, negValue, 'inlay', 'interactive', signal, imageOptions)), signal)
                     if(!gen){
                         return 'Error: Image generation failed'
                     }
                     const imgHTML = new Image()
                     imgHTML.src = gen
-                    try {
-                        const inlay = await raceAbort(() => (writeInlayImage(imgHTML, { signal })), signal)
-                        return `{{inlay::${inlay}}}`
-                    } catch (error) {
-                        throwIfAborted(signal)
-                        if (error instanceof InlayImageWriteError) {
-                            console.warn('Failed to decode Lua-generated inlay image:', error)
-                            return 'Error: Image generation failed'
-                        }
-                        throw error
-                    }
+                    const name = typeof options?.name === 'string' && options.name ? options.name : undefined
+                    const inlay = await raceAbort(() => (writeInlayImage(imgHTML, { signal, name })), signal)
+                    return `{{inlay::${inlay}}}`
                 } catch (error) {
                     if (signal?.aborted) return 'Error: Image generation failed'
-                    throw error
+                    // Keep failures inside the script instead of aborting the whole run
+                    console.error('Error in generateImage:', error)
+                    return 'Error: Image generation failed'
                 }
             })
 
@@ -1538,7 +1584,8 @@ end
 }
 
 async function makeLuaFactory(){
-    const _luaFactory = new LuaFactory()
+    const nodeRuntime = typeof process === 'object' && !!process.versions?.node
+    const _luaFactory = new LuaFactory(nodeRuntime ? undefined : luaWasmUrl)
     async function mountFile(name:string){
         let code = ''
         for(let i = 0; i < 3; i++){

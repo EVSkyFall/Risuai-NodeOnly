@@ -1,3 +1,4 @@
+import { attachSplitChats } from "../../../server/node/splitChats.mjs";
 import { Packr, Unpackr, decode } from "msgpackr/index-no-eval";
 import * as fflate from "fflate";
 import { createBotPresetTemplate, getDatabase, type Database } from "./database.svelte";
@@ -404,6 +405,7 @@ export class RisuSaveDecoder {
     }[] = []
     async decode(data: Uint8Array): Promise<Database> {
         console.log('Decoding RisuSave data');
+        const chatRecords = [];
         let offset = magicRisuSaveHeader.length;
         //@ts-expect-error Database has required fields, but we initialize empty and populate incrementally during decode
         let db:Database = {}
@@ -493,6 +495,9 @@ export class RisuSaveDecoder {
                     }
                     break;
                 }
+                case RisuSaveType.CHAT:
+                    chatRecords.push(JSON.parse(this.blocks[key].content));
+                    break;
                 case RisuSaveType.CHARACTER_WITH_CHAT:
                 case RisuSaveType.CHARACTER_WITHOUT_CHAT:{
                     db.characters ??= [];
@@ -572,6 +577,7 @@ export class RisuSaveDecoder {
                 }
             }
         }
+        attachSplitChats(db.characters ??= [], chatRecords);
         //to fix botpreset bugs
         if(!Array.isArray(db.botPresets) || db.botPresets.length === 0){
             db.botPresets = [createBotPresetTemplate()]
@@ -957,8 +963,11 @@ export class RisuSavePatcher {
     }
 
     /** The baseline itself (what this client last synced against). Read-only
-     *  by contract: set() replaces it with a fresh object rather than mutating
-     *  it, so a reference taken before set() stays the pre-attempt view. */
+     *  by contract. set() replaces the root object but changes entries of its
+     *  characters, modules and botPresets in place, so a reference taken
+     *  before set() is the pre-attempt view only because the save loop runs
+     *  set() through prepare(), on a copy, and moves the baseline in commit()
+     *  after the server took the save. */
     baselineDb(): any {
         return this.lastSyncedDb ?? null
     }

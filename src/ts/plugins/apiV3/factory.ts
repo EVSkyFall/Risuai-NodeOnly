@@ -659,6 +659,7 @@ await (async function() {
             if (propertyCache.has(prop)) {
                 return propertyCache.get(prop);
             }
+            if (!availableRootMethods.has(prop)) return undefined;
             return (...args) => sendRequest('CALL_ROOT', { method: prop, args: args });
         }
     });
@@ -723,7 +724,20 @@ export const AWAIT_PARSED_DOCUMENT = `if (document.readyState === 'loading') {
                     await new Promise((resolve) => document.addEventListener('DOMContentLoaded', resolve, { once: true }));
                 }`;
 
-export function guestDocument(csp: string, nonce: string, userCode: string) {
+// The API's own function names (upstream 25d96dcd): the guest proxy answers
+// `undefined` for any other name, so `typeof risuai.optional` can detect an
+// optional method and `risuai` is not mistaken for a thenable.
+export function rootMethodNames(apiFactory: Record<string, unknown>): string[] {
+    return Object.keys(apiFactory).filter((name) => typeof apiFactory[name] === 'function');
+}
+
+// Declared before the bridge inside the same first <head> script, so the
+// bridge stays the first <script> and its source is unchanged.
+export function availableRootMethodsDeclaration(rootMethods: string[]) {
+    return `const availableRootMethods = new Set(${JSON.stringify(rootMethods).replace(/</g, '\\u003c')});`;
+}
+
+export function guestDocument(csp: string, nonce: string, userCode: string, rootMethods: string[]) {
     return `
       <!DOCTYPE html>
       <html>
@@ -733,6 +747,7 @@ export function guestDocument(csp: string, nonce: string, userCode: string) {
         <script nonce="${nonce}">
             document.querySelector('meta#csp-meta')?.remove();
             (async () => {
+                ${availableRootMethodsDeclaration(rootMethods)}
                 ${GUEST_BRIDGE_SCRIPT}
                 ${AWAIT_PARSED_DOCUMENT}
                 (async () => {
@@ -1171,7 +1186,7 @@ export class SandboxHost {
         window.addEventListener('message', this.messageHandlerRef);
 
 
-        this.iframe.srcdoc = guestDocument(this.csp, this.nonce, userCode);
+        this.iframe.srcdoc = guestDocument(this.csp, this.nonce, userCode, rootMethodNames(this.apiFactory));
 
         return () => {
             this.terminate();

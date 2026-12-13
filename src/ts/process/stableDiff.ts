@@ -10,6 +10,7 @@ import { processZipWithMetadata } from "./processzip"
 import random from "lodash/random"
 import type { IllustrationPromptV1 } from "./illustrationJobs/types"
 import { isNaiV5ImageModel } from "./illustrationJobs/imagePromptMeasurement"
+import { naiEmphasis } from "./naiCharacterPrompts"
 
 export type ImageGenerationResult =
     | { ok: true; bytesOrDataUrl: string; providerStatus: number }
@@ -826,13 +827,7 @@ async function generateAIImageInternal(
         const dimensions = applyImageOrientation(db.NAIImgConfig.width, db.NAIImgConfig.height, options.orientation)
 
         if(options.preservePromptText !== true){
-            genPrompt = genPrompt
-                .replaceAll('\\(', "♧")
-                .replaceAll('\\)', "♤")
-                .replaceAll('(','{')
-                .replaceAll(')','}')
-                .replaceAll('♧','(')
-                .replaceAll('♤',')')
+            genPrompt = naiEmphasis(genPrompt)
         }
 
         let reqlist:any = {}

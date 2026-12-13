@@ -21,6 +21,7 @@ import { reanchorChatPage, reanchorRebasedSelection } from "./storage/rebaseSele
 import { AutoStorage } from "./storage/autoStorage";
 import {
     ConflictError,
+    isRequestTimeout,
     type PersistWarning,
     type AssetManifestDescriptor,
     type AssetManifestOperation,
@@ -420,6 +421,9 @@ export async function saveAsset(data: Uint8Array, customId: string = '', fileNam
  * @returns {Promise<Uint8Array>} - A promise that resolves to the data of the loaded asset file.
  */
 export async function loadAsset(id: string) {
+    if (id && (typeof id !== 'string' || !id.startsWith('assets/') || id.split(/[\\/]/).includes('..'))) {
+        throw new Error('Invalid asset id')
+    }
     return await forageStorage.getItem(id) as unknown as Uint8Array
 }
 
@@ -608,6 +612,13 @@ export function previewPersistFailureToast() {
     })
 }
 
+// The save-error dialog only informs: saving goes on either way. It shows
+// after the fifth failure in a row that got an answer or a refused
+// connection, and once saves have kept failing for this long whatever the
+// cause. A save request that gets no answer waits out a deadline that doubles
+// each time, so a count alone would take hours to show a dead link.
+const SAVE_ERROR_DIALOG_AFTER_MS = 10 * 60 * 1000
+
 export function requestImmediateSave(options?: {
     forceFullWrite?: boolean
 }) {
@@ -661,6 +672,11 @@ export async function saveDb() {
     let lastSavedSeq = 0
     let savetrys = 0
     let saveRetryDelay = 500
+    // Since when saves have kept failing (performance.now()), and the error
+    // the dialog shows (see SAVE_ERROR_DIALOG_AFTER_MS).
+    let saveFailingSince: number | null = null
+    let saveErrorClock: ReturnType<typeof setTimeout> | null = null
+    let lastSaveError: unknown = null
     let archiveGuardNoticeShown = false
     const knownChatIdsByCharacter = new Map<string, Set<string>>(
         (getDatabase()?.characters ?? [])
@@ -1022,7 +1038,7 @@ export async function saveDb() {
         const writtenEtag = forageStorage.getDbEtag()
         if (!writtenEtag) return
         try {
-            const serverBytes = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
+            const serverBytes = await forageStorage.getItem('database/database.bin', { saveDeadline: true }) as unknown as Uint8Array
             const readEtag = forageStorage.getDbEtag()
             if (!serverBytes || serverBytes.length === 0 || readEtag !== writtenEtag) {
                 // Someone else wrote meanwhile (or the read did not match the
@@ -1071,7 +1087,7 @@ export async function saveDb() {
         const unitLifecycle = typeof saveUnitLifecycle !== 'undefined' ? saveUnitLifecycle : null
         unitLifecycle?.flushDirtyUnits(db, toSave)
         try {
-            const latestData = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
+            const latestData = await forageStorage.getItem('database/database.bin', { saveDeadline: true }) as unknown as Uint8Array
             if (latestData && latestData.length > 0) {
                 const latestDb = await decodeRisuSave(latestData) as Database
                 unitLifecycle?.flushDirtyUnits(db, toSave)
@@ -1301,6 +1317,10 @@ export async function saveDb() {
                 await saveChatToServer(chaId, chatIndex, chatId, chat)
             } catch (e) {
                 console.error(`[Save] Failed to save chat ${chaId}/${chatId}:`, e)
+                // No answer: the link is probably down, and every other chat
+                // would wait out its own deadline. They stay queued with the
+                // rest of this attempt.
+                if (isRequestTimeout(e)) throw e
                 failedChats.push({ chaId, chatId, message: errorMessage(e) })
             }
         }
@@ -1599,7 +1619,7 @@ export async function saveDb() {
             timing.fullEncodeMs = lap()
             const currentEtag = forageStorage.getDbEtag()
             try {
-                await forageStorage.setItem('database/database.bin', dbData, currentEtag ?? undefined)
+                await forageStorage.setItem('database/database.bin', dbData, currentEtag ?? undefined, { saveDeadline: true })
             } catch (conflictErr) {
                 if (conflictErr instanceof ConflictError) {
                     restoreCarriedUnitIds()
@@ -1638,6 +1658,37 @@ export async function saveDb() {
         }
     }
 
+    function showSaveError(error: unknown) {
+        savetrys = 0
+        armSaveErrorClock(SAVE_ERROR_DIALOG_AFTER_MS)
+        alertError(error)
+    }
+
+    function armSaveErrorClock(delayMs: number) {
+        if (saveErrorClock !== null) clearTimeout(saveErrorClock)
+        saveErrorClock = setTimeout(() => {
+            saveErrorClock = null
+            if (saveFailingSince === null) return
+            // The dialog would replace the password prompt: look again later.
+            if (forageStorage.realStorage?.isWaitingForPassword?.()) {
+                armSaveErrorClock(SAVE_ERROR_DIALOG_AFTER_MS)
+                return
+            }
+            showSaveError(lastSaveError)
+        }, Math.max(0, delayMs))
+        ;(saveErrorClock as any).unref?.()
+    }
+
+    function settleSaveFailures() {
+        savetrys = 0
+        saveFailingSince = null
+        lastSaveError = null
+        if (saveErrorClock !== null) {
+            clearTimeout(saveErrorClock)
+            saveErrorClock = null
+        }
+    }
+
     async function triggerSave(options?: {
         forceFullWrite?: boolean
     }) {
@@ -1664,7 +1715,7 @@ export async function saveDb() {
                 else if (result === 'retry') recordSample('retry')
                 if (result === 'saved') {
                     lastSavedSeq = seq
-                    savetrys = 0
+                    settleSaveFailures()
                     saveRetryDelay = 500
                 } else if (result === 'retry') {
                     retry = true
@@ -1677,10 +1728,15 @@ export async function saveDb() {
                 requeueTrackedChanges(toSave)
                 changed = true
                 retry = true
-                savetrys += 1
+                lastSaveError = error
+                if (saveFailingSince === null) {
+                    saveFailingSince = startedAt
+                    armSaveErrorClock(SAVE_ERROR_DIALOG_AFTER_MS - (performance.now() - startedAt))
+                }
+                // A request with no answer counts toward the clock only.
+                if (!isRequestTimeout(error)) savetrys += 1
                 if (savetrys > 4) {
-                    alertError(error)
-                    savetrys = 0
+                    showSaveError(error)
                     return
                 }
                 else {

@@ -54,7 +54,7 @@ export function createSeedBackup(opts: SeedOptions = {}): Buffer {
     coldStorageEntries = {},
   } = opts
 
-  const characters = Array.from({ length: characterCount }, (_, ci) => {
+  const characters: Array<Record<string, unknown>> = Array.from({ length: characterCount }, (_, ci) => {
     const chaId = `test-char-${ci}`
     const chats = Array.from({ length: chatsPerCharacter }, (_, chatIdx) => ({
       id: `chat-${ci}-${chatIdx}`,

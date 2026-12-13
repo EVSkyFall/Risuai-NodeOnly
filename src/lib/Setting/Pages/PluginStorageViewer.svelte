@@ -14,6 +14,7 @@
     import ShDialog from 'src/lib/UI/GUI/ShDialog.svelte'
     import ShBadge from 'src/lib/UI/GUI/ShBadge.svelte'
     import ShToggle from 'src/lib/UI/GUI/ShToggle.svelte'
+    import { onDestroy } from 'svelte'
     import {
         RefreshCwIcon,
         Trash2Icon,
@@ -103,6 +104,20 @@
     let editText = $state('')
     let saving = $state(false)
     let saveToken = 0
+    // Leaving the page invalidates every pending load, detail, save and value
+    // search, so none of them keeps reading storage or touching this view.
+    let disposed = false
+    onDestroy(() => {
+        disposed = true
+        loadToken++
+        detailToken++
+        saveToken++
+        valueSearchToken++
+        if (valueSearchTimer !== null) {
+            clearTimeout(valueSearchTimer)
+            valueSearchTimer = null
+        }
+    })
 
     const filtered = $derived.by(() => {
         const k = searchKey.trim().toLowerCase()
@@ -191,6 +206,7 @@
 
     // ── actions ────────────────────────────────────────────────────────────
     async function load() {
+        if (disposed) return
         const token = ++loadToken
         const requestedBackend = backend
         cancelValueSearch()
@@ -352,6 +368,8 @@
             notifySuccess(language.pluginStorageDeleted)
         } catch (e) {
             notifyError(e instanceof Error ? e.message : String(e))
+            // The value may be gone even if its origin record was not removed.
+            if (requestedBackend === backend) await load()
         }
     }
 
@@ -584,7 +602,7 @@
             <span class="text-xs opacity-60">{loadError}</span>
         </div>
     {:else if filtered.length === 0}
-        <div class="text-textcolor2 text-sm text-center py-12">{language.pluginStorageEmpty}</div>
+        <div role="status" class="text-textcolor2 text-sm text-center py-12">{isFiltered ? language.searchNoResults : language.pluginStorageEmpty}</div>
     {:else}
         {#each filtered as entry (entry.key)}
             <div
@@ -592,7 +610,7 @@
                 role="button"
                 tabindex="0"
                 onclick={() => openDetail(entry)}
-                onkeydown={(e) => { if (e.key === 'Enter') openDetail(entry) }}
+                onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDetail(entry) } }}
             >
                 <span class="font-mono text-sm text-textcolor truncate flex-1 min-w-0" title={entry.key}>{entry.key}</span>
                 {#if entry.owner}

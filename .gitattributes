@@ -1,0 +1,5 @@
+# Comfy workflow templates and their source fixtures are identified by the
+# SHA-256 of their exact bytes, so a CRLF checkout (core.autocrlf on Windows)
+# changes what the registry and the template build see.
+server/node/comfy/templates/*.json text eol=lf
+server/node/comfy/fixtures/*.json text eol=lf

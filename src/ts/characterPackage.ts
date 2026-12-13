@@ -4,7 +4,7 @@ import { alertConfirm, alertError, alertStore, alertWait, notifySuccess } from '
 import { exportCharacterCard, importCharacterProcess } from './characterCards'
 import { LocalWriter, readImage, VirtualWriter } from './globalApi.svelte'
 import { language } from 'src/lang'
-import { type character, getDatabase, setDatabase, saveImage, normalizeChat } from './storage/database.svelte'
+import { type character, getCharacterByIndex, getDatabase, setDatabase, saveImage, normalizeChat } from './storage/database.svelte'
 import type { Chat } from './storage/database.svelte'
 import { fetchChatFromServer } from './storage/chatStorage'
 import { selectSingleFile } from './util'
@@ -399,8 +399,7 @@ export async function exportCharacterPackage(
     }
 ): Promise<void> {
     try {
-        const db = getDatabase({ snapshot: true })
-        const char = safeStructuredClone(db.characters[charIndex]) as character
+        const char = getCharacterByIndex(charIndex, { snapshot: true })
         if (!char) {
             alertError('Character not found')
             return
@@ -477,15 +476,7 @@ export async function exportCharacterPackage(
         if (options.includeCharacter) {
             progress(language.characterPackageProgressCharacter)
             const virtualWriter = new VirtualWriter()
-            const charClone = safeStructuredClone(char) as character
-            charClone.image = charClone.image || ''
-            if (!charClone.image) {
-                const res = await fetch('/none.webp')
-                const data = new Uint8Array(await res.arrayBuffer())
-                const { saveAsset } = await import('./globalApi.svelte')
-                charClone.image = await saveAsset(data)
-            }
-            await exportCharacterCard(charClone, 'charx', {
+            await exportCharacterCard(char, 'charx', {
                 writer: virtualWriter,
                 spec: 'v3',
                 onProgress: (msg, pct) => {
@@ -613,9 +604,11 @@ export async function exportCharacterPackage(
 
 // ── Import (new character) ──
 
-export async function importCharacterPackage(): Promise<void> {
+export async function importCharacterPackage(picked?: File): Promise<void> {
     try {
-        const file = await selectSingleFile(['zip'])
+        const file = picked
+            ? { name: picked.name, data: new Uint8Array(await picked.arrayBuffer()) }
+            : await selectSingleFile(['zip'])
         if (!file) return
 
         const parsed = await parseAndValidatePackage(file)
@@ -664,22 +657,29 @@ export async function importCharacterPackage(): Promise<void> {
                 alertError('Character file not found in package')
                 return
             }
-            const result = await importCharacterProcess({
+            // Take the card itself and add it here. A declined low-level access
+            // prompt or an invalid card adds nothing, yet the importer still
+            // returns the last index, and a count can match a character another
+            // device added meanwhile: either would hand the package's chats to
+            // an existing character.
+            const imported = await importCharacterProcess({
                 name: manifest.character.file.split('/').pop() || 'package.charx',
-                data: charxBytes
+                data: charxBytes,
+                returnCharacter: true
             })
-            if (result === undefined || result === null) {
+            if (!imported || typeof imported === 'number') {
                 alertError('Failed to import character from package')
                 return
             }
-            newCharIndex = result
+            const importDb = getDatabase()
+            importDb.characters.push(imported)
+            newCharIndex = importDb.characters.length - 1
         }
 
         let db = getDatabase()
+        const newChar = db.characters[newCharIndex] as character
 
         try {
-            const newChar = db.characters[newCharIndex] as character
-
             const personaIdMap = await importPersonas(manifest, unzipped, importProgress)
             importChatsToCharacter(manifest, unzipped, newChar, personaIdMap, importProgress)
             await importInlays(manifest, unzipped, newChar.chaId, importCurrentStep, importTotalSteps, progressLabel)
@@ -688,7 +688,9 @@ export async function importCharacterPackage(): Promise<void> {
             checkCharOrder()
             notifySuccess(language.characterPackageImportSuccess)
         } catch (error) {
-            db.characters.splice(newCharIndex, 1)
+            // By id: the list can change while personas and inlays import.
+            const index = db.characters.findIndex((c) => c.chaId === newChar.chaId)
+            if (index !== -1) db.characters.splice(index, 1)
             setDatabase(db)
             throw error
         }

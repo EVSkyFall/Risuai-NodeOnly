@@ -73,6 +73,7 @@ vi.mock('src/ts/process/files/inlays', () => ({
 const coordinatorModule = await import('../coordinator')
 const coordinatorRecordModule = await import('../coordinatorRecord')
 const executorModule = await import('../executor')
+const executorSignalModule = await import('../executorSignal')
 const featureModule = await import('../featureFlag')
 const illustrationEventsModule = await import('../illustrationEvents')
 const lockModule = await import('../locks')
@@ -88,6 +89,7 @@ const {
 } = coordinatorModule
 const { claimCoordinator } = coordinatorRecordModule
 const {
+    ILLUSTRATION_EXECUTOR_POLL_MS,
     commitIllustrationAssetReadyJob,
     deriveIllustrationAssetId,
     pokeExecutor,
@@ -96,6 +98,7 @@ const {
     startIllustrationExecutor,
     stopIllustrationExecutor,
 } = executorModule
+const { signalIllustrationExecutor } = executorSignalModule
 const { IllustrationFeatureDisabledError, setIllustrationFeatureEnabled } = featureModule
 const { subscribeIllustrationWakeHints } = illustrationEventsModule
 const { resetIllustrationLockManagerAccessorForTests, setIllustrationLockManagerAccessorForTests } = lockModule
@@ -282,6 +285,29 @@ function deferred<T>() {
     return { promise, resolve }
 }
 
+// A write whose image decode never settles (happy-dom never loads an image): like the real
+// writeInlayImage, it ends only when its signal is aborted, and then rejects with AbortError.
+function holdDecodeUntilAborted() {
+    const started = deferred<AbortSignal>()
+    harness.writeInlay.mockImplementationOnce((image: HTMLImageElement, options: { signal: AbortSignal }) => {
+        harness.events.push('asset-write')
+        expect(image.complete).toBe(false)
+        started.resolve(options.signal)
+        return new Promise((_resolve, reject) => {
+            options.signal.addEventListener('abort', () => {
+                reject(new DOMException('Aborted', 'AbortError'))
+            }, { once: true })
+        })
+    })
+    return started.promise
+}
+
+// Lets a pending cancel check (one ledger read behind the FIFO ledger lock) finish.
+async function settleCancelChecks(jobId: string): Promise<void> {
+    await illustrationJobStore.getJob(jobId)
+    for (let index = 0; index < 10; index++) await Promise.resolve()
+}
+
 beforeEach(async () => {
     vi.useFakeTimers()
     vi.setSystemTime(BASE_TIME)
@@ -455,7 +481,9 @@ describe('illustration executor', () => {
         expect(harness.writeInlay.mock.calls[0][1]).toMatchObject({
             id: committed?.assetId,
             target: { charId: 'character-1', chatId: 'conversation-1' },
+            signal: expect.any(AbortSignal),
         })
+        expect(harness.writeInlay.mock.calls[0][1]).not.toHaveProperty('decodeTimeoutMs')
         expect(harness.provider).toHaveBeenCalledWith(
             positive,
             harness.database.characters[0],
@@ -1602,4 +1630,117 @@ describe('illustration executor', () => {
             expect(harness.strictSave).not.toHaveBeenCalled()
         },
     )
+
+    // The decode has no time limit any more (owner, 2026-12-13). A cancel is what ends one that
+    // never settles, so the job leaves asset_writing and the pump reaches the next job.
+    test('a cancel ends an image decode that never settles, and the next queued job runs', async () => {
+        const { queued } = await createQueuedJobs()
+        const decodeStarted = holdDecodeUntilAborted()
+
+        await startIllustrationExecutor()
+        const pumping = pokeExecutor()
+        const signal = await decodeStarted
+        const writing = await illustrationJobStore.getJob(queued[0].jobId)
+        expect(writing?.state).toBe('asset_writing')
+
+        // A wake with no cancel behind it leaves the decode running.
+        signalIllustrationExecutor()
+        await settleCancelChecks(queued[0].jobId)
+        expect(signal.aborted).toBe(false)
+
+        await cancelLedger({ jobId: queued[0].jobId, expectedVersion: writing!.version })
+        await pumping
+
+        expect(signal.aborted).toBe(true)
+        expect(await illustrationJobStore.getJob(queued[0].jobId)).toMatchObject({
+            state: 'uncertain',
+            error: { code: 'asset_write_uncertain', certainty: 'uncertain' },
+        })
+        expect((await illustrationJobStore.getJob(queued[1].jobId))?.state).toBe('committed')
+        expect(harness.writeInlay).toHaveBeenCalledTimes(2)
+        expect(harness.strictSave).toHaveBeenCalledTimes(1)
+    })
+
+    test('a cancel made in another tab ends a stuck decode at the next ledger poll', async () => {
+        const { queued } = await createQueuedJob()
+        const decodeStarted = holdDecodeUntilAborted()
+
+        await startIllustrationExecutor()
+        const pumping = pokeExecutor()
+        const signal = await decodeStarted
+
+        await vi.advanceTimersByTimeAsync(ILLUSTRATION_EXECUTOR_POLL_MS)
+        await settleCancelChecks(queued.jobId)
+        expect(signal.aborted).toBe(false)
+
+        // Another tab writes the cancel to the shared ledger; no wake reaches this executor.
+        const writing = await illustrationJobStore.getJob(queued.jobId)
+        await illustrationJobStore.requestCancel({ jobId: queued.jobId, expectedVersion: writing!.version })
+        await vi.advanceTimersByTimeAsync(ILLUSTRATION_EXECUTOR_POLL_MS)
+        await pumping
+
+        expect(signal.aborted).toBe(true)
+        expect((await illustrationJobStore.getJob(queued.jobId))?.state).toBe('uncertain')
+    })
+
+    test('a job cancelled before its image arrived keeps a slow decode and its image (§20)', async () => {
+        const { queued } = await createQueuedJob()
+        const providerResult = deferred<any>()
+        const providerStarted = deferred<void>()
+        harness.provider.mockImplementationOnce(async () => {
+            harness.events.push('provider')
+            providerStarted.resolve()
+            return await providerResult.promise
+        })
+        const decodeStarted = deferred<AbortSignal>()
+        const decodeDone = deferred<void>()
+        harness.writeInlay.mockImplementationOnce(async (_image: unknown, options: { id: string, signal: AbortSignal }) => {
+            harness.events.push('asset-write')
+            decodeStarted.resolve(options.signal)
+            await decodeDone.promise
+            harness.integrity.set(options.id, 'complete')
+            return options.id
+        })
+
+        await startIllustrationExecutor()
+        const pumping = pokeExecutor()
+        await providerStarted.promise
+        const generating = await illustrationJobStore.getJob(queued.jobId)
+        await cancelLedger({ jobId: queued.jobId, expectedVersion: generating!.version })
+        providerResult.resolve({
+            result: { ok: true, bytesOrDataUrl: 'data:image/png;base64,AA==', providerStatus: 200 },
+            compatibilityValue: 'data:image/png;base64,AA==',
+        })
+        const signal = await decodeStarted.promise
+
+        // Another cancel click and several polls while the decode is slow do not end it.
+        const writing = await illustrationJobStore.getJob(queued.jobId)
+        expect(writing).toMatchObject({ state: 'asset_writing', cancelRequestedAt: expect.any(Number) })
+        await cancelLedger({ jobId: queued.jobId, expectedVersion: writing!.version })
+        await vi.advanceTimersByTimeAsync(ILLUSTRATION_EXECUTOR_POLL_MS * 3)
+        await settleCancelChecks(queued.jobId)
+        expect(signal.aborted).toBe(false)
+
+        decodeDone.resolve()
+        await pumping
+
+        expect(signal.aborted).toBe(false)
+        expect((await illustrationJobStore.getJob(queued.jobId))?.state).toBe('cancelled')
+        expect(harness.integrity.get((await illustrationJobStore.getJob(queued.jobId))!.assetId!)).toBe('complete')
+        expect(harness.strictSave).not.toHaveBeenCalled()
+    })
+
+    test('stopping the executor ends a pending image decode and the job settles as uncertain', async () => {
+        const { queued } = await createQueuedJob()
+        const decodeStarted = holdDecodeUntilAborted()
+
+        await startIllustrationExecutor()
+        void pokeExecutor()
+        const signal = await decodeStarted
+
+        await stopIllustrationExecutor()
+
+        expect(signal.aborted).toBe(true)
+        expect((await illustrationJobStore.getJob(queued.jobId))?.state).toBe('uncertain')
+    })
 })

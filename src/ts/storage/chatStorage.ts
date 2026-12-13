@@ -226,7 +226,7 @@ export async function fetchChatFromServer(chaId: string, chatIndex: number, chat
 // fetchChatFromServer above, which always transfers the whole chat.
 const chatDeltaSync = createChatDeltaSync({
     enqueueChatSave: (chaId, chatId, save) => forageStorage.realStorage.enqueueChatSave(chaId, chatId, save),
-    fetchChatContentDelta: (chaId, chatIndex, chatId, base, baseRev) => forageStorage.realStorage.fetchChatContentDelta(chaId, chatIndex, chatId, base, baseRev),
+    fetchChatContentDelta: (chaId, chatIndex, chatId, base, baseRev, options) => forageStorage.realStorage.fetchChatContentDelta(chaId, chatIndex, chatId, base, baseRev, options),
     saveChatContentDelta: (chaId, chatIndex, chatId, chat, base) => forageStorage.realStorage.saveChatContentDeltaUnqueued(chaId, chatIndex, chatId, chat, base),
     postChatContent: (chaId, chatIndex, chatId, chat, options) => forageStorage.realStorage.postChatContent(chaId, chatIndex, chatId, chat, options),
 }, indexedDbChatCopies)
@@ -265,7 +265,9 @@ export function configureChatSyncHost(host: ChatSyncHost): void {
 
 const chatSync = createChatSync({
     enqueue: (chaId, chatId, run) => forageStorage.realStorage.enqueueChatSave(chaId, chatId, run),
-    fetchChat: (chaId, chatIndex, chatId, baseRev) => chatDeltaSync.fetchChatRev(chaId, chatIndex, chatId, baseRev),
+    // Every chat sync read runs inside the chat's save queue: one that never
+    // answers would hold that chat's saves, so it has the save deadline.
+    fetchChat: (chaId, chatIndex, chatId, baseRev) => chatDeltaSync.fetchChatRev(chaId, chatIndex, chatId, baseRev, { saveDeadline: true }),
     postChat: (chaId, chatIndex, chatId, chat, options) => chatDeltaSync.postChat(chaId, chatIndex, chatId, chat, options),
     findLive: (chaId, chatId) => chatSyncHost.findLive(chaId, chatId),
     isGenerating: (chatId) => chatSyncHost.isGenerating(chatId),

@@ -22,10 +22,15 @@ import type { ChatPostOptions, ChatPostOutcome, DurableChatSaveResult } from './
 
 export interface ChatDeltaTransport {
     enqueueChatSave?<T>(chaId: string, chatId: string, save: () => Promise<T>): Promise<T>
-    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null, baseRev?: string | null): Promise<{ chat: any, deltaBase: number | null, revision?: string | null } | { notModified: true, revision?: string | null } | null>
+    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null, baseRev?: string | null, options?: ChatFetchOptions): Promise<{ chat: any, deltaBase: number | null, revision?: string | null } | { notModified: true, revision?: string | null } | null>
     saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'>
     /** Revision-aware POST. Without it saves go through saveChatContentDelta and carry no revision. */
     postChatContent?(chaId: string, chatIndex: number, chatId: string, chat: any, options: ChatPostOptions): Promise<ChatPostOutcome>
+}
+
+export interface ChatFetchOptions {
+    /** A read inside the chat's save queue: cut off like a save request when it gets no answer. */
+    saveDeadline?: boolean
 }
 
 export type ChatFetchResult =
@@ -82,7 +87,7 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
 
     // The chat with the revision the server holds it under. With `baseRev`,
     // an unchanged chat comes back as 'same' and nothing is transferred.
-    async function fetchChatRev(chaId: string, chatIndex: number, chatId: string, baseRev?: string | null): Promise<ChatFetchResult> {
+    async function fetchChatRev(chaId: string, chatIndex: number, chatId: string, baseRev?: string | null, options?: ChatFetchOptions): Promise<ChatFetchResult> {
         const key = chatCopyKey(chaId, chatId)
         let copy: Chat | null = null
         // A check against a known revision is expected to answer "unchanged":
@@ -101,7 +106,7 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
             ? { count: copy.message.length, fp: prefixFingerprint(copyFingerprints, copy.message.length) }
             : null
 
-        const result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, base, baseRev ?? null)
+        const result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, base, baseRev ?? null, options)
         if (!result) return { kind: 'missing' }
         if ('notModified' in result) return { kind: 'same', revision: result.revision ?? null }
 

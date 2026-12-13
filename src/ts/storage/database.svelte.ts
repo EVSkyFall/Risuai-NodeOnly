@@ -28,6 +28,7 @@ import {
     getPersonaUnitRootKeys,
     getPresetUnitRootKeys,
     liveUnitSyncState,
+    normalizeFallbackModels,
     normalizePromptTemplate,
 } from './presetPersonaUnits';
 
@@ -36,6 +37,7 @@ export {
     getPersonaUnitRootKeys,
     getPresetUnitRootKeys,
     liveUnitSyncState,
+    normalizeFallbackModels,
 }
 
 //APP_VERSION_POINT is to locate the app version in the database file for version bumping
@@ -724,20 +726,7 @@ export function populateDatabaseDefaults(data:Database):Database{
         data.hotkeys = data.hotkeys.filter(h => h.action !== 'scrollToActiveChar')
     }
     
-    data.fallbackModels ??= {
-        memory: [],
-        emotion: [],
-        translate: [],
-        otherAx: [],
-        model: []
-    }
-    data.fallbackModels = {
-        model: data.fallbackModels.model.filter((v) => v !== ''),
-        memory: data.fallbackModels.memory.filter((v) => v !== ''),
-        emotion: data.fallbackModels.emotion.filter((v) => v !== ''),
-        translate: data.fallbackModels.translate.filter((v) => v !== ''),
-        otherAx: data.fallbackModels.otherAx.filter((v) => v !== '')
-    }
+    data.fallbackModels = normalizeFallbackModels(data.fallbackModels, { dropBlank: true })
     data.customModels ??= []
     data.authRefreshes ??= []
     data.rememberToolUsage ??= true
@@ -976,7 +965,7 @@ export function newChatModelDefaults(): Partial<Pick<Chat, 'useModelPreset' | 'm
 
 // ── Prompt Option State (per-chat toggle sync) ──────────────────────
 
-function parseToggleKeysFromTemplate(template:string){
+export function parseToggleKeysFromTemplate(template:string){
     const keys = new Set<string>()
     for(const rawLine of template.split('\n')){
         const line = rawLine.trim()
@@ -1653,12 +1642,6 @@ export interface Database{
     igpPrompt:string
     useTokenizerCaching:boolean
     claudeAdaptiveDisplaySummarized:boolean
-    claudeTokenizerFactorKO:number
-    claudeTokenizerFactorEN:number
-    claudeTokenizerFactorJP:number
-    claudeTokenizerFactorSamplesKO:number
-    claudeTokenizerFactorSamplesEN:number
-    claudeTokenizerFactorSamplesJP:number
     showMenuHypaMemoryModal:boolean
     authRefreshes:{
         url:string
@@ -3361,6 +3344,10 @@ export async function importPreset(f:{
     }
     pre.name ??= "Imported"
     pre.id = uuidv4()
+    // Stored complete, so exporting it again (to upstream too) is safe.
+    if(pre.fallbackModels !== undefined){
+        pre.fallbackModels = normalizeFallbackModels(pre.fallbackModels)
+    }
     if(!Array.isArray(db.botPresets)){
         db.botPresets = []
     }

@@ -441,3 +441,308 @@ test.each(['button', 'form'] as const)('keeps a %s script on the chat it started
   expect(opened).toEqual({ message: [], scriptstate: {} })
   expect(result.chat).toBe(started)
 })
+
+test('setFullChat preserves message metadata on an identity round-trip', async () => {
+  const message = [
+    {
+      role: 'user',
+      data: 'hello',
+      chatId: 'id-user',
+      time: 100,
+      name: 'alice',
+      otherUser: true,
+    },
+    {
+      role: 'char',
+      data: 'hi',
+      chatId: 'id-char',
+      time: 200,
+      saying: 'char-a',
+      generationInfo: { generationId: 'gen-1', model: 'model-x' },
+      promptInfo: { promptText: [] },
+    },
+  ]
+
+  const result = await runScripted(
+    `
+      function onStart(id)
+        setFullChat(id, getFullChat(id))
+      end
+    `,
+    {
+      char: {} as never,
+      chat: { message: structuredClone(message) } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.chat.message).toEqual(message)
+})
+
+test('setFullChat matches messages by chatId and only overwrites role and data', async () => {
+  const result = await runScripted(
+    `
+      function onStart(id)
+        local chat = getFullChat(id)
+        chat[1].data = "edited"
+        chat[2].role = "user"
+        chat[2].time = 999
+        table.insert(chat, 1, { role = "char", data = "prepended" })
+        setFullChat(id, chat)
+      end
+    `,
+    {
+      char: {} as never,
+      chat: {
+        message: [
+          { role: 'user', data: 'first', chatId: 'id-1', time: 1 },
+          { role: 'char', data: 'second', chatId: 'id-2', time: 2, generationInfo: { generationId: 'gen-2' } },
+        ],
+      } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.chat.message).toEqual([
+    { role: 'char', data: 'prepended' },
+    { role: 'user', data: 'edited', chatId: 'id-1', time: 1 },
+    { role: 'user', data: 'second', chatId: 'id-2', time: 2, generationInfo: { generationId: 'gen-2' } },
+  ])
+})
+
+test('setFullChat drops messages that are no longer present and does not alias duplicated chatIds', async () => {
+  const result = await runScripted(
+    `
+      function onStart(id)
+        local chat = getFullChat(id)
+        table.remove(chat, 1)
+        table.insert(chat, { role = chat[1].role, data = "copy", chatId = chat[1].chatId })
+        setFullChat(id, chat)
+      end
+    `,
+    {
+      char: {} as never,
+      chat: {
+        message: [
+          { role: 'user', data: 'first', chatId: 'id-1', time: 1 },
+          { role: 'char', data: 'second', chatId: 'id-2', time: 2 },
+        ],
+      } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.chat.message).toEqual([
+    { role: 'char', data: 'second', chatId: 'id-2', time: 2 },
+    { role: 'char', data: 'copy' },
+  ])
+  expect(result.chat.message[0]).not.toBe(result.chat.message[1])
+})
+
+// PocketRisu: scripts written before getFullChat exposed chatId rebuild the
+// table as { role, data }. Their metadata is kept by position while the length
+// is unchanged (86f2fe41f); after an insert or a delete it is not guessed.
+test('setFullChat keeps metadata by position for a same-length rebuild without chatId', async () => {
+  const result = await runScripted(
+    `
+      function onStart(id)
+        local chat = getFullChat(id)
+        local rebuilt = {}
+        for i, m in ipairs(chat) do
+          rebuilt[i] = { role = m.role, data = m.data .. "!" }
+        end
+        setFullChat(id, rebuilt)
+      end
+    `,
+    {
+      char: {} as never,
+      chat: {
+        message: [
+          { role: 'user', data: 'first', chatId: 'id-1', time: 1 },
+          { role: 'char', data: 'second', chatId: 'id-2', time: 2, generationInfo: { generationId: 'gen-2' } },
+        ],
+      } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.chat.message).toEqual([
+    { role: 'user', data: 'first!', chatId: 'id-1', time: 1 },
+    { role: 'char', data: 'second!', chatId: 'id-2', time: 2, generationInfo: { generationId: 'gen-2' } },
+  ])
+})
+
+test('setFullChat does not guess metadata by position after an insert without chatId', async () => {
+  const result = await runScripted(
+    `
+      function onStart(id)
+        setFullChat(id, {
+          { role = "char", data = "new" },
+          { role = "user", data = "first" },
+          { role = "char", data = "second" },
+        })
+      end
+    `,
+    {
+      char: {} as never,
+      chat: {
+        message: [
+          { role: 'user', data: 'first', chatId: 'id-1', time: 1 },
+          { role: 'char', data: 'second', chatId: 'id-2', time: 2 },
+        ],
+      } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.chat.message).toEqual([
+    { role: 'char', data: 'new' },
+    { role: 'user', data: 'first' },
+    { role: 'char', data: 'second' },
+  ])
+})
+
+test('setFullChat does not reuse a message already claimed by chatId for a position fallback', async () => {
+  const result = await runScripted(
+    `
+      function onStart(id)
+        local chat = getFullChat(id)
+        setFullChat(id, {
+          { role = "user", data = "a" },
+          { role = chat[1].role, data = "moved", chatId = chat[1].chatId },
+        })
+      end
+    `,
+    {
+      char: {} as never,
+      chat: {
+        message: [
+          { role: 'user', data: 'first', chatId: 'id-1', time: 1 },
+          { role: 'char', data: 'second', chatId: 'id-2', time: 2 },
+        ],
+      } as never,
+      mode: 'start',
+    }
+  )
+
+  expect(result.chat.message).toEqual([
+    { role: 'user', data: 'a' },
+    { role: 'user', data: 'moved', chatId: 'id-1', time: 1 },
+  ])
+})
+
+async function runGenerateImage(db: Record<string, unknown>, luaArgs: string) {
+  await configureAsyncApis()
+  const { getDatabase } = await import('../storage/database.svelte')
+  const { generateAIImage } = await import('./stableDiff')
+  const { writeInlayImage } = await import('./files/inlays')
+  vi.mocked(getDatabase).mockReturnValue({ characters: [], ...db } as any)
+  vi.mocked(generateAIImage).mockClear()
+  vi.mocked(writeInlayImage).mockClear()
+  try {
+    const result = await runScripted(`onStart = async(function(id) return generateImage(id, ${luaArgs}):await() end)`, {
+      char: {} as never, chat: { message: [] } as never, mode: 'start', lowLevelAccess: true,
+    })
+    const calls = vi.mocked(generateAIImage).mock.calls
+    return { res: result.res, calls, options: calls[0]?.[6] as Record<string, any> | undefined, writes: vi.mocked(writeInlayImage).mock.calls }
+  } finally {
+    vi.unstubAllGlobals()
+  }
+}
+
+const twoCharacters = `"base (tag)", "lowres", { characters = { { prompt = "1girl (smile)", negative = "blurry", x = 0.3, y = 0.5 }, { prompt = "1boy" } } }`
+
+test.each(['nai-diffusion-4-full', 'nai-diffusion-4-5-curated', 'nai-diffusion-5-full', 'nai-diffusion-5-full-medium'])(
+  'Lua generateImage characters reach the illustration prompt on NovelAI %s',
+  async (NAIImgModel) => {
+    const { res, calls, options } = await runGenerateImage({ sdProvider: 'novelai', NAIImgModel }, twoCharacters)
+    expect(res).toBe('{{inlay::image-id}}')
+    expect(calls[0].slice(0, 6)).toEqual(['base (tag)', {}, 'lowres', 'inlay', 'interactive', undefined])
+    expect(options).toEqual({
+      orientation: undefined,
+      illustrationPrompt: {
+        schemaVersion: 1,
+        layout: 'nai-v4-characters',
+        basePositive: 'base (tag)',
+        baseNegative: 'lowres',
+        characterPositives: ['1girl {smile}', '1boy'],
+        characterNegatives: ['blurry', ''],
+        characterCenters: [{ x: 0.3, y: 0.5 }, null],
+      },
+    })
+  },
+)
+
+test.each([
+  ['NovelAI V3', { sdProvider: 'novelai', NAIImgModel: 'nai-diffusion-3' }],
+  ['WebUI', { sdProvider: 'webui', NAIImgModel: 'nai-diffusion-4-full' }],
+  ['ComfyUI', { sdProvider: 'comfyui', NAIImgModel: 'nai-diffusion-4-full' }],
+  ['no image settings', {}],
+])('Lua generateImage characters leave the request unchanged on %s', async (_name, db) => {
+  const { res, options } = await runGenerateImage(db, twoCharacters)
+  expect(res).toBe('{{inlay::image-id}}')
+  expect(options).toStrictEqual({ orientation: undefined })
+})
+
+test.each([
+  ['no options', '"base", "neg"'],
+  ['options without characters', '"base", "neg", { orientation = "portrait" }'],
+  ['an empty characters table', '"base", "neg", { characters = {} }'],
+  ['characters that are not a table', '"base", "neg", { characters = "1girl" }'],
+])('Lua generateImage with %s passes the same request as before on NovelAI V4', async (_name, args) => {
+  const { res, options } = await runGenerateImage({ sdProvider: 'novelai', NAIImgModel: 'nai-diffusion-4-full' }, args)
+  expect(res).toBe('{{inlay::image-id}}')
+  expect(options).toStrictEqual({ orientation: args.includes('portrait') ? 'portrait' : undefined })
+})
+
+test.each([
+  ['holes', '{ { prompt = "a" }, nil, { prompt = "c", x = 0.7 } }', ['a', 'c'], [null, { x: 0.7, y: 0 }]],
+  ['named keys', '{ { prompt = "a" }, foo = "bar" }', ['a'], [null]],
+  ['an explicit index 0', '{ [0] = { prompt = "z" }, { prompt = "a" } }', ['z', 'a'], [null, null]],
+])('Lua generateImage reads a characters table with %s as a list', async (_name, table, positives, centers) => {
+  const { res, options } = await runGenerateImage({ sdProvider: 'novelai', NAIImgModel: 'nai-diffusion-4-5-full' }, `"base", "", { characters = ${table} }`)
+  expect(res).toBe('{{inlay::image-id}}')
+  expect(options?.illustrationPrompt.characterPositives).toEqual(positives)
+  expect(options?.illustrationPrompt.characterCenters).toEqual(centers)
+})
+
+test('Lua generateImage honours use_coords and names its inlay', async () => {
+  const { options, writes } = await runGenerateImage(
+    { sdProvider: 'novelai', NAIImgModel: 'nai-diffusion-4-full' },
+    '"base", "", { characters = { { prompt = "a" } }, use_coords = true, name = "portrait" }',
+  )
+  expect(options?.illustrationPrompt.characterCenters).toEqual([{ x: 0, y: 0 }])
+  expect(writes[0][1]).toEqual({ signal: undefined, name: 'portrait' })
+})
+
+test('Lua generateImage keeps a failure inside the script', async () => {
+  const { generateAIImage } = await import('./stableDiff')
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    await configureAsyncApis()
+    vi.mocked(generateAIImage).mockRejectedValueOnce(new Error('provider down'))
+    const result = await runScripted(`onStart = async(function(id)
+      local first = generateImage(id, "base"):await()
+      return first .. "|continued"
+    end)`, { char: {} as never, chat: { message: [] } as never, mode: 'start', lowLevelAccess: true })
+    expect(result.res).toBe('Error: Image generation failed|continued')
+    expect(error).toHaveBeenCalledWith('Error in generateImage:', expect.any(Error))
+  } finally {
+    error.mockRestore()
+    vi.unstubAllGlobals()
+  }
+})
+
+test('Lua alertInput passes its default value', async () => {
+  const { alertInput } = await import('../alert')
+  await configureAsyncApis()
+  try {
+    const result = await runScripted(`onStart = async(function(id) return alertInput(id, "name?", "Alice"):await() end)`, {
+      char: {} as never, chat: { message: [] } as never, mode: 'start',
+    })
+    expect(result.res).toBe('answer')
+    expect(alertInput).toHaveBeenLastCalledWith('name?', undefined, 'Alice')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

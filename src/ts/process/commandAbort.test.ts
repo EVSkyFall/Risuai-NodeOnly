@@ -19,6 +19,7 @@ vi.mock('./lorebook.svelte', () => ({ loadLoreBookV3Prompt: vi.fn() }))
 vi.mock('./index.svelte', () => ({ sendChat: harness.send }))
 vi.mock('./triggers', () => ({ runTrigger: harness.trigger }))
 import { processMultiCommand } from './command'
+import { raceAbort } from './abort'
 import { abortGeneration, endAllGenerations, endGeneration, generationStates, registerAbort, startGeneration } from './generationState'
 
 beforeEach(() => { endAllGenerations(); harness.chat.message = []; vi.clearAllMocks() })
@@ -82,6 +83,61 @@ test('a multisend invoked by an active trigger cannot hand off that generation',
     expect(get(generationStates).get(harness.chat.id)).toMatchObject({ generationId: 'active-send', abortController: controller })
 })
 
+
+describe('multisend when the nested send throws', () => {
+    test('releases the per-chat guard when no parent owns it', async () => {
+        harness.send.mockImplementation(async () => {
+            startGeneration(harness.chat.id, 'nested')
+            throw new Error('send failed')
+        })
+        await expect(processMultiCommand('/multisend first')).rejects.toThrow('send failed')
+        expect(get(generationStates).has(harness.chat.id)).toBe(false)
+    })
+
+    test('restores the owned parent so a later send proceeds', async () => {
+        const controller = prepare()
+        harness.send.mockImplementationOnce(async () => {
+            startGeneration(harness.chat.id, 'nested')
+            throw new Error('send failed')
+        })
+        await expect(processMultiCommand('/multisend first', controller.signal, 'input-command')).rejects.toThrow('send failed')
+        expect(get(generationStates).get(harness.chat.id)).toMatchObject({ generationId: 'input-command', abortController: controller })
+
+        const sent = vi.fn()
+        harness.send.mockImplementation(async () => {
+            if (get(generationStates).has(harness.chat.id)) return false
+            sent()
+            startGeneration(harness.chat.id, 'nested')
+            return true
+        })
+        await processMultiCommand('/multisend second', controller.signal, 'input-command')
+        expect(sent).toHaveBeenCalledOnce()
+        expect(get(generationStates).get(harness.chat.id)).toMatchObject({ generationId: 'input-command', abortController: controller })
+    })
+
+    test('Stop leaves no entry behind when the caller ends its generation first', async () => {
+        // The chat screen races the command against the same signal and ends
+        // its entry in finally; its abort listener fires before multisend's.
+        const controller = prepare()
+        harness.send.mockImplementation(async () => {
+            startGeneration(harness.chat.id, 'nested')
+            return new Promise(() => {})
+        })
+        const caller = (async () => {
+            try {
+                await raceAbort(() => processMultiCommand('/multisend first', controller.signal, 'input-command'), controller.signal)
+            } finally {
+                endGeneration(harness.chat.id)
+            }
+        })()
+        for (let i = 0; i < 30; i++) await Promise.resolve()
+        expect(harness.send).toHaveBeenCalledOnce()
+        abortGeneration(harness.chat.id)
+        await expect(caller).rejects.toMatchObject({ name: 'AbortError' })
+        for (let i = 0; i < 30; i++) await Promise.resolve()
+        expect(get(generationStates).has(harness.chat.id)).toBe(false)
+    })
+})
 
 test('multisend restores Stop even when a nested send cleared its pending controller', async () => {
     const controller = prepare()

@@ -70,7 +70,6 @@ export type InlayImageWriteOptions = {
     ext?: string
     id?: string
     target?: InlayTarget
-    decodeTimeoutMs?: number
 }
 
 export type InlayImageBytesWriteOptions = {
@@ -92,7 +91,6 @@ export type InlayAssetIntegrity = {
 
 export type InlayImageWriteErrorCode =
     | 'INLAY_IMAGE_LOAD_ERROR'
-    | 'INLAY_IMAGE_DECODE_TIMEOUT'
     | 'INLAY_CANVAS_CONTEXT_UNAVAILABLE'
     | 'INLAY_CANVAS_DRAW_FAILED'
     | 'INLAY_CANVAS_ENCODE_FAILED'
@@ -132,7 +130,6 @@ const inlayVideoExts = [
 
 const INLAY_PREFIX = 'inlay/'
 const INLAY_INFO_PREFIX = 'inlay_info/'
-const DEFAULT_INLAY_DECODE_TIMEOUT_MS = 15_000
 
 // ── Memory LRU cache ──
 type LRUEntry = {
@@ -521,18 +518,12 @@ function getSafeCharacterName(name: unknown, fallbackId: string, index: number):
 
 export async function postInlayAsset(img: { name: string, data: Uint8Array }) {
     const extention = img.name.split('.').at(-1)
-    const imgObj = new Image()
-
     if (inlayImageExts.includes(extention)) {
-        imgObj.src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
+        const src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
         try {
-            return await writeInlayImage(imgObj, { name: img.name, ext: extention })
-        } catch (error) {
-            if (error instanceof InlayImageWriteError) {
-                console.warn('Failed to decode uploaded inlay image:', error)
-                return null
-            }
-            throw error
+            return await writeInlayImageFromSrc(src, img.name)
+        } finally {
+            URL.revokeObjectURL(src)
         }
     }
 
@@ -567,17 +558,16 @@ export async function writeInlayImage(imgObj: HTMLImageElement, arg: InlayImageW
         )
     }
 
+    // The decode has no time limit: a slow decode (a large image on a slow device) is still a
+    // working one. The caller's signal is what ends a decode that never settles.
     await new Promise<void>((resolve, reject) => {
         let settled = false
-        let timeout: ReturnType<typeof setTimeout> | null = null
+        const signal = arg.signal
 
         const cleanup = () => {
-            if (timeout !== null) {
-                clearTimeout(timeout)
-                timeout = null
-            }
             imgObj.removeEventListener('load', handleLoad)
             imgObj.removeEventListener('error', handleError)
+            signal?.removeEventListener('abort', handleAbort)
         }
         const resolveOnce = () => {
             if (settled) return
@@ -585,7 +575,7 @@ export async function writeInlayImage(imgObj: HTMLImageElement, arg: InlayImageW
             cleanup()
             resolve()
         }
-        const rejectOnce = (error: InlayImageWriteError) => {
+        const rejectOnce = (error: InlayImageWriteError | DOMException) => {
             if (settled) return
             settled = true
             cleanup()
@@ -622,18 +612,13 @@ export async function writeInlayImage(imgObj: HTMLImageElement, arg: InlayImageW
                 event,
             ))
         }
+        const handleAbort = () => {
+            rejectOnce(new DOMException('Aborted', 'AbortError'))
+        }
 
         imgObj.addEventListener('load', handleLoad)
         imgObj.addEventListener('error', handleError)
-
-        if (!settled) {
-            timeout = setTimeout(() => {
-                rejectOnce(new InlayImageWriteError(
-                    'INLAY_IMAGE_DECODE_TIMEOUT',
-                    `Inlay image decode timed out after ${arg.decodeTimeoutMs ?? DEFAULT_INLAY_DECODE_TIMEOUT_MS}ms.`,
-                ))
-            }, arg.decodeTimeoutMs ?? DEFAULT_INLAY_DECODE_TIMEOUT_MS)
-        }
+        signal?.addEventListener('abort', handleAbort, { once: true })
 
         if (!settled && imgObj.complete) {
             if (imgObj.naturalWidth > 0) {
@@ -697,6 +682,36 @@ export async function writeInlayImageBytes(
     return arg.id
 }
 
+// V3 createInlay. These are ordinary chat inlays with v4 ids (unlike the fork's `plugin-inlay-*`
+// primitives), so the server's media transcoder converts a lossless PNG one to WebP after 30 days
+// like any other inlay; the creation time stays in inlay_meta.
+export async function createInlayFromData(data: Uint8Array | string, name?: string) {
+    if(typeof data === 'string'){
+        //reject remote URLs so plugins can't bypass nativeFetch's URL restrictions
+        if(!data.startsWith('data:')){
+            throw new Error('String input must be an image data URI')
+        }
+        return await writeInlayImageFromSrc(data, name)
+    }
+
+    //mime is only a hint; undecodable bytes reject with InlayImageWriteError in writeInlayImage
+    const imageType = getImageType(data)
+    const mimeType = imageType === 'Unknown' ? 'application/octet-stream' : `image/${imageType.toLowerCase()}`
+
+    const src = URL.createObjectURL(new Blob([asBuffer(data)], {type: mimeType}))
+    try {
+        return await writeInlayImageFromSrc(src, name)
+    } finally {
+        URL.revokeObjectURL(src)
+    }
+}
+
+function writeInlayImageFromSrc(src: string, name?: string): Promise<string> {
+    const imgObj = new Image()
+    imgObj.src = src
+    return writeInlayImage(imgObj, { name })
+}
+
 export type InlaySignature = {
     signatures: {
         type: 'function' | 'text'
@@ -731,6 +746,13 @@ export async function getInlayAsset(id: string) {
         await getInlayInfoStorage().setItem(id, buildInlayExplorerInfo(toCoreInlayAsset(img)))
     }
     return { ...toCoreInlayAsset(img), data }
+}
+
+// Keep the additional metadata read off the chat rendering path.
+export async function getInlayAssetForPlugin(id: string) {
+    const [asset, meta] = await Promise.all([getInlayAsset(id), getInlayMeta(id)])
+    if (!asset || !(meta?.createdAt > 0)) return asset
+    return { ...asset, created: meta.createdAt }
 }
 
 // Returns with Blob
@@ -1008,19 +1030,32 @@ export function scanLocalInlayReferences(): InlayScanResult {
     const refCounts: Record<string, number> = Object.create(null)
     let totalMessages = 0
 
+    const scan = (text: unknown) => {
+        if (typeof text !== 'string') return
+        // Reset regex state and create fresh instance to avoid lastIndex issues
+        const regex = new RegExp(INLAY_REF_REGEX.source, 'g')
+        let m: RegExpExecArray | null
+        while ((m = regex.exec(text)) !== null) {
+            const id = m[1]
+            refCounts[id] = (refCounts[id] ?? 0) + 1
+        }
+    }
+
+    // Same places as addInlayRefCounts on the server: message text, the
+    // other swipes, and chat script variables (image-generation triggers).
     for (const char of characters) {
         if (!Array.isArray(char?.chats)) continue
         for (const chat of char.chats) {
+            if (chat?.scriptstate && typeof chat.scriptstate === 'object') {
+                for (const value of Object.values(chat.scriptstate)) scan(value)
+            }
             if (!Array.isArray(chat?.message)) continue
             for (const msg of chat.message) {
                 if (typeof msg?.data !== 'string') continue
                 totalMessages++
-                // Reset regex state and create fresh instance to avoid lastIndex issues
-                const regex = new RegExp(INLAY_REF_REGEX.source, 'g')
-                let m: RegExpExecArray | null
-                while ((m = regex.exec(msg.data)) !== null) {
-                    const id = m[1]
-                    refCounts[id] = (refCounts[id] ?? 0) + 1
+                scan(msg.data)
+                if (Array.isArray(msg.swipes)) {
+                    for (const swipe of msg.swipes) scan(swipe)
                 }
             }
         }
@@ -1038,15 +1073,16 @@ export async function reencodeImage(img: Uint8Array) {
     if (getImageType(img) === 'PNG') return img
     const canvas = document.createElement('canvas')
     const imgObj = new Image()
-    imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], { type: `image/png` }))
-    await imgObj.decode()
-    let drawHeight = imgObj.height
-    let drawWidth = imgObj.width
-    canvas.width = drawWidth
-    canvas.height = drawHeight
-    const ctx = canvas.getContext('2d')
-    ctx.drawImage(imgObj, 0, 0, drawWidth, drawHeight)
-    const b64 = canvas.toDataURL('image/png').split(',')[1]
-    const b = Buffer.from(b64, 'base64')
-    return b
+    const src = URL.createObjectURL(new Blob([asBuffer(img)], { type: 'image/png' }))
+    try {
+        imgObj.src = src
+        await imgObj.decode()
+        canvas.width = imgObj.width
+        canvas.height = imgObj.height
+        const ctx = canvas.getContext('2d')
+        ctx.drawImage(imgObj, 0, 0, imgObj.width, imgObj.height)
+        return Buffer.from(canvas.toDataURL('image/png').split(',')[1], 'base64')
+    } finally {
+        URL.revokeObjectURL(src)
+    }
 }

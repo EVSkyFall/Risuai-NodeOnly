@@ -44,7 +44,7 @@ const {
 } = require('./logs.cjs');
 const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
-const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks } = require('./utils.cjs');
+const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
 const upstreamPluginStorage = require('./upstream-plugin-storage.cjs');
 const { createAssetManifestStore } = require('./assetManifestStore.cjs');
@@ -357,6 +357,12 @@ function getSnapshotLimits() {
 // first, and that flush can take a new snapshot and trim the oldest one —
 // which may be the very snapshot being restored.
 let restoringSnapshotKey = null;
+// Snapshot taken right before a backup import replaces the database, kept
+// until the import is done: another forced snapshot can follow it at once
+// (recovering upstream plugin storage keys when the imported database is
+// first decoded), and with a small count or byte limit that trim dropped the
+// only copy from before the import.
+let preImportSnapshotKey = null;
 
 function trimSnapshotsToLimits() {
     const { maxCount, maxBytes } = getSnapshotLimits();
@@ -380,7 +386,7 @@ function trimSnapshotsToLimits() {
         const isFirst = i === 0;
         const fitsByCount = i < maxCount;
         const fitsByBytes = runningBytes + e.size <= maxBytes;
-        if (e.key === restoringSnapshotKey) continue;
+        if (e.key === restoringSnapshotKey || e.key === preImportSnapshotKey) continue;
         if (isFirst || (fitsByCount && fitsByBytes)) {
             runningBytes += e.size;
         } else {
@@ -448,6 +454,9 @@ function snapshotUsage() {
     return { count: keys.length, bytes, logicalBytes };
 }
 
+// Last snapshot number handed out by this process (see the stamp below).
+let lastSnapshotStamp = 0;
+
 // `force` skips the cooldown — used before one-way migrations, where a
 // snapshot of the pre-migration blob is the only rollback path.
 function createBackupAndRotate({ force = false } = {}) {
@@ -463,16 +472,36 @@ function createBackupAndRotate({ force = false } = {}) {
         return;
     }
 
-    const backupKey = `${DB_BACKUP_PREFIX}${(now / 100).toFixed()}.bin`;
+    // Keys have 100 ms resolution, and a new snapshot must sort newest (trim
+    // keeps the newest). Two snapshots inside one step (the forced one before
+    // a backup import, then another one forced right after it) shared a key,
+    // so the second overwrote the only pre-import copy; and a
+    // number below one already handed out would be trimmed at once. Count up
+    // from the last one, skipping keys left from before a restart. The key
+    // stays digits. The first time, start above the existing snapshots: a
+    // clock set back (a board without a clock booting before time sync) would
+    // otherwise give the new one the oldest number.
+    if (lastSnapshotStamp === 0) {
+        for (const key of listSnapshotKeys()) {
+            const existing = Number(key.slice(DB_BACKUP_PREFIX.length, -4));
+            if (Number.isFinite(existing) && existing > lastSnapshotStamp) lastSnapshotStamp = existing;
+        }
+    }
+    let stamp = Math.max(Number((now / 100).toFixed()), lastSnapshotStamp + 1);
+    let backupKey = '';
     // Blob + plugin rows land atomically so a snapshot never exists half-made.
     sqliteDb.transaction(() => {
+        while (kvSize(`${DB_BACKUP_PREFIX}${stamp}.bin`) !== null) stamp++;
+        backupKey = `${DB_BACKUP_PREFIX}${stamp}.bin`;
         kvCopyValue('database/database.bin', backupKey);
         pluginStorage.snapshotTo(snapshotPluginId(backupKey));
     })();
+    lastSnapshotStamp = stamp;
     // Advance the cooldown only once the snapshot is committed: a throw above
     // must not suppress the next attempt for the whole interval.
     lastBackupTime = now;
     trimSnapshotsToLimits();
+    return backupKey;
 }
 
 const CHAT_CONTENT_PERSIST_SOURCE = 'chat-content';
@@ -1961,6 +1990,7 @@ function stopTunnel() {
 // ── Update check ─────────────────────────────────────────────────────────────
 const UPDATE_CHECK_DISABLED = process.env.RISU_UPDATE_CHECK === 'false';
 const UPDATE_CHECK_URL = process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check';
+const PUBLIC_STATS_DISABLED = process.env.RISU_PUBLIC_STATS_CHECK === 'false';
 const PUBLIC_STATS_URL = (process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check').replace(/\/check$/, '/api/public-stats');
 
 // Re-read on each call so non-portable updates (docker/git pull) without a
@@ -2569,7 +2599,7 @@ function normalizeFilePathHeader(value) {
 }
 
 function isHex(str) {
-    return hexRegex.test(str.toUpperCase().trim()) || str === '__password';
+    return hexRegex.test(str.toUpperCase().trim());
 }
 
 async function hashJSON(json){
@@ -3273,10 +3303,15 @@ async function assertBackupDatabaseDecodable(raw) {
 // ─── Shared backup import logic ─────────────────────────────────────────────
 // Accepts any async iterable of Buffer chunks (HTTP request body, file stream, etc.)
 async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
-    return withComfyWorldReplacementGate(() => importBackupFromSourceUnlocked(
-        dataSource,
-        { maxBytes, totalBytes, onProgress },
-    ))
+    try {
+        return await withComfyWorldReplacementGate(() => importBackupFromSourceUnlocked(
+            dataSource,
+            { maxBytes, totalBytes, onProgress },
+        ));
+    } finally {
+        // However the import ended, the pre-import snapshot rotates normally again.
+        preImportSnapshotKey = null;
+    }
 }
 
 async function importBackupFromSourceUnlocked(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
@@ -3379,7 +3414,7 @@ async function importBackupFromSourceUnlocked(dataSource, { maxBytes = 0, totalB
     // Always snapshot the live database right before it is replaced. The
     // default cooldown could skip this when an autosave snapshot landed
     // within the last few minutes, leaving no pre-import copy to restore.
-    createBackupAndRotate({ force: true });
+    preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
     sqliteDb.pragma('synchronous = OFF');
 
@@ -4493,6 +4528,11 @@ const reverseProxyFunc = async (req, res, next) => {
         }
         res.header(headObj);
         res.status(originalResponse.status);
+        // fetch gives a null body for 204, 205 and 304; there is nothing to pipe
+        if (!originalResponse.body) {
+            res.end();
+            return;
+        }
         await pipeline(originalResponse.body, res, { signal });
 
 
@@ -4601,6 +4641,11 @@ const reverseProxyFunc_get = async (req, res, next) => {
         res.header(headObj);
         // send response status to client
         res.status(originalResponse.status);
+        // fetch gives a null body for 204, 205 and 304; there is nothing to pipe
+        if (!originalResponse.body) {
+            res.end();
+            return;
+        }
         // send response body to client
         await pipeline(originalResponse.body, res, { signal });
     }
@@ -6565,7 +6610,10 @@ async function buildFullExportDbValue({ embedPluginStorage = false, warnings = [
     const hasPluginRows = embedPluginStorage && pluginStorage.list().length > 0;
     const dbObj = await decodeRisuSave(raw);
     const hasArchive = Object.prototype.hasOwnProperty.call(dbObj, 'nodeOnlyArchivedCharacters');
-    if (!hasPluginRows && !hasArchive) return raw;
+    // A copied upstream folder can still hold split chats before the first
+    // save. Older readers need ordinary inline chats in the export, so those
+    // are re-encoded below.
+    if (!hasPluginRows && !hasArchive && !hasSplitChatBlocks(raw)) return raw;
     if (hasPluginRows) {
         const fromDb = dbObj.pluginCustomStorage;
         const merged = pluginStorage.readAll();
@@ -8524,28 +8572,49 @@ function jsonLength(value) {
 // chat messages. Mirrors INLAY_REF_REGEX in src/ts/process/files/inlays.ts.
 const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
 
+// Bump when addInlayRefCounts reads more fields: archive index rows counted
+// by an older version are counted again from their payload.
+const INLAY_REFS_VERSION = 2;
+
+// Counts every place a chat keeps an inlay token: each message's text and its
+// other swipes, and the chat's script variables (image-generation triggers
+// store the token there). Mirrors scanLocalInlayReferences in inlays.ts.
 function addInlayRefCounts(refCounts, chats) {
     let messages = 0;
+    const scan = (text) => {
+        if (typeof text !== 'string') return;
+        INLAY_REF_RE.lastIndex = 0;
+        let m;
+        while ((m = INLAY_REF_RE.exec(text)) !== null) {
+            refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
+        }
+    };
     for (const chat of Array.isArray(chats) ? chats : []) {
         let message = chat?.message;
+        let scriptstate = chat?.scriptstate;
         if (isColdStorageChat(chat)) {
             const key = chat.message[0].data.slice(COLD_STORAGE_HEADER.length);
             try {
-                const entry = readColdStorageJsonEntry(key);
-                message = Array.isArray(entry?.coldData) ? entry.coldData : entry?.coldData?.message;
+                const coldData = readColdStorageJsonEntry(key)?.coldData;
+                message = Array.isArray(coldData) ? coldData : coldData?.message;
                 if (!Array.isArray(message)) throw new Error('missing or malformed cold chat');
+                // restoreColdStorageChat puts the cold entry's variables back
+                // over the chat's own, so those are the ones it will keep.
+                if (!Array.isArray(coldData) && coldData?.scriptstate) scriptstate = coldData.scriptstate;
             } catch (error) {
                 throw new Error(`Cold chat inlay references could not be read (${key}): ${error?.message || error}`);
             }
+        }
+        if (scriptstate && typeof scriptstate === 'object') {
+            for (const value of Object.values(scriptstate)) scan(value);
         }
         if (!Array.isArray(message)) continue;
         for (const msg of message) {
             if (typeof msg?.data !== 'string') continue;
             messages++;
-            INLAY_REF_RE.lastIndex = 0;
-            let m;
-            while ((m = INLAY_REF_RE.exec(msg.data)) !== null) {
-                refCounts[m[1]] = (refCounts[m[1]] ?? 0) + 1;
+            scan(msg.data);
+            if (Array.isArray(msg.swipes)) {
+                for (const swipe of msg.swipes) scan(swipe);
             }
         }
     }
@@ -8563,12 +8632,22 @@ function archiveInlayRefCounts(chats) {
     }
 }
 
-// Which inlay images are still referenced by a chat message. The client
-// cannot answer this itself: lazy-loaded chats are placeholders with no
-// messages in the browser, and deactivated characters' chats live only in
-// their archive rows (their counts come from archive-meta, orphan rows
-// included — kept rows keep their images). Fails closed: an unreadable index
-// makes the whole request fail rather than under-count.
+function archiveColdStorageKeys(chats) {
+    return (Array.isArray(chats) ? chats : [])
+        .filter(isColdStorageChat)
+        .map(chat => chat.message[0].data.slice(COLD_STORAGE_HEADER.length));
+}
+
+// Which inlay images are still referenced by a chat. The client cannot answer
+// this itself: lazy-loaded chats are placeholders with no messages in the
+// browser, and deactivated characters' chats live only in their archive rows
+// (their counts come from archive-meta, orphan rows included — kept rows keep
+// their images). Rows with cold chats, and old rows that do not say whether
+// they have any, are counted from their payload on every scan and fail the
+// whole request when it cannot be read rather than under-count. Rows known to
+// have no cold chats use their stored counts; those counted by an older
+// scanner are counted again once, keeping their old counts if the payload
+// cannot be read.
 app.get('/api/inlays/references', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
@@ -8587,18 +8666,51 @@ app.get('/api/inlays/references', async (req, res, next) => {
             for (const meta of listArchiveMetas()) {
                 archived++;
                 let refs = meta.inlayRefs;
+                let counted = false;
                 // Older indices counted only the COLD header. Read their payload
                 // as well as rows known to contain cold chats on every scan.
                 if (!Array.isArray(meta.coldStorageKeys) || meta.coldStorageKeys.length > 0) {
                     const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
                     if (!decoded) throw new Error(`archive payload missing: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
+                    const archivedChats = decoded.payload.character.chats;
                     refs = Object.create(null);
-                    addInlayRefCounts(refs, decoded.payload.character.chats);
+                    addInlayRefCounts(refs, archivedChats);
+                    counted = true;
+                    if (!Array.isArray(meta.coldStorageKeys)) {
+                        // Record which cold chats the row has (usually none), so
+                        // a row without any is not decoded again on every scan.
+                        try {
+                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({
+                                ...meta,
+                                coldStorageKeys: archiveColdStorageKeys(archivedChats),
+                                inlayRefs: refs,
+                                inlayRefsVersion: INLAY_REFS_VERSION,
+                            }), 'utf-8'));
+                        } catch (err) {
+                            logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} index could not be updated: ${err?.message || err}`);
+                        }
+                    }
                 }
                 // Fail closed: an index row without inlay counts cannot vouch
                 // for its chats, and skipping it would under-count.
                 if (!refs || typeof refs !== 'object') {
                     throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
+                }
+                if (!counted && meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
+                    // Counted by an older scanner that missed swipes and script
+                    // variables: count again from the payload, once. An
+                    // unreadable payload keeps its old counts, which cover
+                    // every message text but no swipes or variables.
+                    try {
+                        const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
+                        if (decoded) {
+                            refs = Object.create(null);
+                            addInlayRefCounts(refs, decoded.payload.character.chats);
+                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
+                        }
+                    } catch (err) {
+                        logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${err?.message || err}`);
+                    }
                 }
                 for (const [id, count] of Object.entries(refs)) {
                     if (typeof count === 'number' && count > 0) refCounts[id] = (refCounts[id] ?? 0) + count;
@@ -8674,8 +8786,9 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         // about which fields hold asset references.
         assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
         // Inlay references of the archived chats, for /api/inlays/references.
-        coldStorageKeys: (fullChats || []).filter(isColdStorageChat).map(chat => chat.message[0].data.slice(COLD_STORAGE_HEADER.length)),
+        coldStorageKeys: archiveColdStorageKeys(fullChats),
         inlayRefs: archiveInlayRefCounts(fullChats),
+        inlayRefsVersion: INLAY_REFS_VERSION,
     };
     kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
     logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
@@ -10077,6 +10190,7 @@ app.post('/api/inlays/compress', async (req, res) => {
 
 // ── Public stats proxy ───────────────────────────────────────────────────────
 app.get('/api/public-stats', async (req, res) => {
+    if (PUBLIC_STATS_DISABLED) return res.json({ disabled: true });
     try {
         const r = await fetch(PUBLIC_STATS_URL);
         if (!r.ok) { res.status(r.status).json({ error: 'upstream error' }); return; }
@@ -10343,6 +10457,10 @@ app.post('/api/self-update', async (req, res) => {
             for (const e of newEntries) {
                 if (skipMove.has(e)) continue;
                 const dest = path.join(appDir, e);
+                // Phase 1 left the keep entries in place, so the rm below would
+                // delete them: an older release shipped an empty backups/ (left by
+                // the build's boot test) and replaced the user's server backups.
+                if (keep.has(e) && existsSync(dest)) continue;
                 await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
                 await moveAcrossVolumes(path.join(sourceDir, e), dest);
                 moved.push(e);
@@ -11943,14 +12061,22 @@ async function startServer() {
                 console.log(`[Server] http://localhost:${port}/`);
             });
         }
+        // Node ends any request whose body has not fully arrived within 300 s.
+        // A save upload on a slow link can need longer, and the client answers
+        // a cut-off save by retrying with a doubled deadline, so the same cut
+        // would repeat forever. headersTimeout still ends connections that
+        // never finish sending their headers.
+        server.requestTimeout = 0;
     } catch (error) {
         logger.error('[Server] Failed to start server :', error);
         process.exit(1);
     }
 }
 
-// Graceful shutdown: flush pending patches and checkpoint WAL before exit
-for (const sig of ['SIGTERM', 'SIGINT']) {
+// Graceful shutdown: flush pending patches and checkpoint WAL before exit.
+// SIGHUP comes when the window or terminal closes (Windows console, Termux
+// session); without a listener Node dies on it at once, even under nohup.
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, async () => {
         console.log(`[Server] Received ${sig}, flushing pending data...`);
         stopTunnel();

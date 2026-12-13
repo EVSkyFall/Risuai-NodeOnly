@@ -343,7 +343,7 @@ Use dedicated methods for standard attributes:
 
 ```javascript
 // For links, use createAnchorElement
-const link = rootDoc.createAnchorElement('https://example.com');
+const link = await rootDoc.createAnchorElement('https://example.com');
 
 // For styles, use style methods
 await element.setStyle('color', 'red');
@@ -743,7 +743,7 @@ await Risuai.setDatabase(db); // Full save
 await Risuai.setDatabaseLite(db);
 ```
 
-`getDatabase()` returns `null` if the user has not granted database access consent.
+`getDatabase()` returns `null` if the user has not granted the `'db'` permission, which covers reading only. `setDatabase()` and `setDatabaseLite()` need the `'dbWrite'` permission, as do `setCharacter()`, `setCharacterToIndex()` and `setChatToIndex()` (see [Permissions](#permissions)).
 
 **Allowed database keys:**
 - `characters`
@@ -936,7 +936,13 @@ const imageData = await Risuai.readImage('asset-id');
 
 // Save assets
 const savedPath = await Risuai.saveAsset(assetData);
+
+// Create an inlay from image data; renders in chat via {{inlay::<id>}}
+// Asks for the 'inlay' permission; returns null if the user declines
+const inlayId = await Risuai.createInlay(imageBytes, { name: 'generated.png' });
 ```
+
+`createInlay` stores the image as WebP, or as PNG when the user turns on "Save Inlay Images as Lossless"; on this server a lossless PNG inlay is converted to WebP after 30 days, so do not rely on its `ext` or bytes staying the same.
 
 #### Inlay Assets (user-attached images / audio / video)
 
@@ -1206,7 +1212,22 @@ if (granted) {
 }
 ```
 
-**Available permissions:** `'fetchLogs'`, `'db'`, `'mainDom'`, `'replacer'`
+**Available permissions** (the APIs that ask for each one):
+
+| Permission | Asked by |
+|---|---|
+| `'fetchLogs'` | `getFetchLogs` |
+| `'db'` | `getDatabase` (reading only) |
+| `'dbWrite'` | `setDatabase`, `setDatabaseLite`, `setCharacter`, `setChar`, `setCharacterToIndex`, `setChatToIndex` |
+| `'mainDom'` | `getRootDocument` |
+| `'replacer'` | `addRisuReplacer`, `addRisuChatListener`, `registerBodyIntercepter` |
+| `'provider'` | running a provider added with `addProvider` |
+| `'sendChat'` | `sendChat` |
+| `'inlay'` | `readInlay`, `createInlay` |
+
+These APIs ask by themselves; `requestPluginPermission` only moves the question to a moment your plugin chooses. A "No" to `'db'`, `'dbWrite'`, `'replacer'`, `'provider'` or `'inlay'` is asked again the next time, while a "No" to `'fetchLogs'`, `'mainDom'` or `'sendChat'` is kept until the user resets the plugin's permissions. One exception: `registerBodyIntercepter` does not ask again after any earlier "No" to `'replacer'`; it returns `null` until the user allows `'replacer'` (through another request or in Settings > Plugins) or resets the plugin's permissions. A permission the user sets to Block in Settings > Plugins is never asked again. `requestPluginPermission` returns `false` without asking for a name not in this table.
+
+`'dbWrite'`: a write the user declines is skipped, and the call resolves without an error. A write that had to wait for the dialog is applied once the user allows it, unless a chat it would replace changed while the dialog was open (a reply arrived, a message was edited or added, or the chat or its character moved or was removed). In that case that one call rejects with an error: read the data again and retry. Request `'dbWrite'` up front with `requestPluginPermission` so the question does not come in the middle of a write. Plugins that were installed when PocketRisu added `'dbWrite'` start with it allowed.
 
 ### Fetch Logs
 
@@ -1430,10 +1451,10 @@ Add clear comments and metadata:
     }, async () => {
         const char = await Risuai.getCharacter();
 
-        const rootDoc = Risuai.getRootDocument();
-        const body = rootDoc.querySelector('body');
+        const rootDoc = await Risuai.getRootDocument();
+        const body = await rootDoc.querySelector('body');
 
-        const infoBox = rootDoc.createElement('div');
+        const infoBox = await rootDoc.createElement('div');
         await infoBox.setStyle('position', 'fixed');
         await infoBox.setStyle('top', '50%');
         await infoBox.setStyle('left', '50%');
@@ -1636,7 +1657,7 @@ await element.setInnerHTML('<script>alert("XSS")</script>');
 // Result: empty element (script removed)
 
 // Use event listeners instead
-const button = rootDoc.createElement('button');
+const button = await rootDoc.createElement('button');
 await button.setTextContent('Click Me');
 await button.addEventListener('click', async () => {
   console.log('Button clicked!');
@@ -1649,15 +1670,15 @@ await button.addEventListener('click', async () => {
 
 ```javascript
 // L Wrong - these are separate contexts
-const rootDoc = Risuai.getRootDocument();
-rootDoc.querySelector('#my-iframe-element'); // Won't find it
+const rootDoc = await Risuai.getRootDocument();
+await rootDoc.querySelector('#my-iframe-element'); // Won't find it
 
 //  Correct - access each separately
 // Your iframe's DOM:
 document.getElementById('my-iframe-element');
 
 // Risuai's main DOM:
-const rootDoc = Risuai.getRootDocument();
+const rootDoc = await Risuai.getRootDocument();
 await rootDoc.querySelector('.Risuai-element');
 ```
 

@@ -530,6 +530,8 @@ export const languageEnglish = {
     localLoreInfo: "Chat Lorebook only applies to the current chat.",
     removeConfirm: "Do you really want to remove: ",
     removeConfirm2: "Do you REALLY want to remove: ",
+    regexDeleteAll: "Delete all regex scripts",
+    regexDeleteAllConfirm: (count: number) => `Delete all ${count} regex scripts? This cannot be undone.`,
     exportConfirm: "Do you want to export this?",
     insertOrder: "Insertion Order",
     activationKeys: "Activation keys",
@@ -619,6 +621,7 @@ export const languageEnglish = {
     plugin: "Plugin",
     language: "Language",
     UiLanguage: "UI Language",
+    newPersona: "New persona",
     createfromScratch: "Create from Scratch",
     importCharacter: "Import Character",
     translator: "Translator",
@@ -1729,6 +1732,8 @@ export const languageEnglish = {
     replacerPermissionConsent: "Plugin {} is requesting permission to replace content in the chat, which may be used to manipulate the conversation. Do you want to allow this?",
     providerPermissionConsent: "Plugin {} is requesting permission to access the provider, which may allow it to make unauthorized API calls. Do you want to allow this?",
     inlayPermissionConsent: "Plugin {} is requesting permission to access the inlay, which may allow it to read, write or edit the inlay content. Do you want to allow this?",
+    dbWriteConsent: "Plugin {} is requesting permission to modify your database, including characters, chats, modules and settings. Do you want to allow this?",
+    dbWriteAllowedNextWrite: "Plugin \"{}\" may now change your data. A chat it was about to overwrite changed while you were being asked, so that one change was not applied, and the plugin was told to read the data again and retry.",
     sendChatConsent: "Plugin {} is requesting permission to send chat messages on your behalf, which will trigger AI responses. Do you want to allow this?",
     pluginPermissionDenyGuide: "Permission request from plugin \"{}\" was denied. Denied permissions will not be asked again.\n\nIf this was a mistake, you can undo it with \"Reset permission responses\" for this plugin in [Settings] > [Plugins].",
     pluginFullStorageAccess: "Provide all plugin data (RisuAI compatible)",
@@ -2534,6 +2539,7 @@ export const languageEnglish = {
     settingActionView: "View",
     settingActionExport: "Export",
     settingActionImport: "Import",
+    searchNoResults: "No matching items.",
     settingActionClear: "Clear",
     showStatistics: "Usage Statistics",
     showStatisticsDesc: "Shows the accumulated usage statistics as a table.",
@@ -2575,8 +2581,12 @@ pluginPermissionLabels: {
             desc: "Reads and rewrites prompts and AI replies before they are used.",
         },
         db: {
-            name: "Full database access",
-            desc: "Reads and modifies the entire database, including chats, characters and settings.",
+            name: "Reading the full database",
+            desc: "Reads the entire database, including chats, characters and settings. Changing it needs the separate \"Changing the database\" permission.",
+        },
+        dbWrite: {
+            name: "Changing the database",
+            desc: "Saves changes to characters, chats, modules and settings, for example when it updates a character or rewrites a chat.",
         },
         mainDom: {
             name: "Main screen (DOM) access",
@@ -2633,6 +2643,12 @@ updatePopupBackupFailedAbort: "The backup failed, so the update was not started.
     protonImportPluginConfirm: (name: string) => `${name} is a plugin. Plugins run code inside the app, so install it only if you trust where it came from.`,
     protonImportInstall: "Install",
     protonImportNotice: "Files are decrypted in your browser. PocketRisu is not an official Proton app.",
+    protonImportCharxPrompt: "How should this .charx be imported?",
+    protonImportAsCharacter: "Import as character",
+    protonImportAsModule: "Import as module",
+    protonImportCharxModuleHint: "The file name ends in .module.charx, so it is a module exported as a .charx.",
+    comfyWorkflow: "Workflow (API)",
+    comfyWorkflowInvalidJson: "Invalid workflow file. It must be a valid JSON.",
 } satisfies I18nTranslation;
 
 type I18nTranslationFunction = (...args: any[]) => string;

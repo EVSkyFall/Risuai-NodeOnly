@@ -41,7 +41,7 @@ test('boot issues its cookie before the first storage read proceeds', async () =
     expect(f.fetch.mock.calls.some(([url]) => url === '/api/list')).toBe(false)
     release(json({ ok: true }))
     expect(await boot).toEqual(['assets/synthetic'])
-    expect(f.session).toHaveBeenCalledWith('/api/session', { method: 'POST', headers: { 'risu-auth': token(1) } })
+    expect(f.session).toHaveBeenCalledWith('/api/session', expect.objectContaining({ method: 'POST', headers: { 'risu-auth': token(1) } }))
 })
 
 test.each(['on-demand', 'background'])('%s JWT refresh renews after boot with the new JWT', async mode => {
@@ -51,7 +51,7 @@ test.each(['on-demand', 'background'])('%s JWT refresh renews after boot with th
     else await vi.advanceTimersByTimeAsync(50000)
     expect(f.refresh).toHaveBeenCalledTimes(1)
     expect(f.session).toHaveBeenCalledTimes(2)
-    expect(f.session).toHaveBeenLastCalledWith('/api/session', { method: 'POST', headers: { 'risu-auth': token(2) } })
+    expect(f.session).toHaveBeenLastCalledWith('/api/session', expect.objectContaining({ method: 'POST', headers: { 'risu-auth': token(2) } }))
 })
 
 test.each(['http', 'network'])('failed %s renewal warns and the next refresh retries', async failure => {
@@ -88,7 +88,7 @@ test('refresh recovered by test_auth renews using the recovered JWT', async () =
     f.refresh.mockResolvedValueOnce(json({}, 503))
     expect(await f.storage.createAuth(true)).toBe(token(2))
     expect(f.session).toHaveBeenCalledTimes(2)
-    expect(f.session).toHaveBeenLastCalledWith('/api/session', { method: 'POST', headers: { 'risu-auth': token(2) } })
+    expect(f.session).toHaveBeenLastCalledWith('/api/session', expect.objectContaining({ method: 'POST', headers: { 'risu-auth': token(2) } }))
 })
 
 test('failed boot issuance recovers at the next background refresh', async () => {

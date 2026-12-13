@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import ts from 'typescript'
 import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds } from './storage/rebaseMerge'
 import { newSaveTiming } from './storage/saveMetrics'
+import { isRequestTimeout } from './storage/requestErrors'
 
 const source = fs.readFileSync('src/ts/globalApi.svelte.ts', 'utf8').replace(/\r\n/g, '\n')
 const ast = ts.createSourceFile('globalApi.ts', source, ts.ScriptTarget.Latest, true)
@@ -15,8 +16,18 @@ function extract(name: string) {
     visit(ast)
     return text
 }
+// triggerSave's save-error dialog state and helpers (saveDb scope).
+function saveFailureScope() {
+    return `
+        let saveFailingSince = null, saveErrorClock = null, lastSaveError = null;
+        ${extract('showSaveError')}
+        ${extract('armSaveErrorClock')}
+        ${extract('settleSaveFailures')}
+    `
+}
 function run(code: string, deps: Record<string, any>) {
-    deps = { newSaveTiming, recordSaveSample: vi.fn(), recordDbTransferSize: vi.fn(),
+    deps = { newSaveTiming, recordSaveSample: vi.fn(), recordDbTransferSize: vi.fn(), isRequestTimeout,
+        SAVE_ERROR_DIALOG_AFTER_MS: 10 * 60 * 1000, forageStorage: { realStorage: null },
         mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds,
         supportsPatchSync: false, generatingCharacters: () => new Map(), abortGenerationsAndWait: async () => {},
         normalizeJSON: (x: any) => x, convertStubsToPlaceholders: (x: any) => x,
@@ -36,6 +47,7 @@ test('cause3: save loop retries beyond fifth failure and resets its backoff afte
         let changed = false, saveInFlight = null, savetrys = 0, saveRetryDelay = 500;
         const saving = { state: false };
         const changeTracker = { chat: [], character: [] };
+        ${saveFailureScope()}
         ${extract('triggerSave')}
         return { triggerSave, dirty: () => changed, clear: () => changed = false };
     `, { persistTrackedChanges: persist, takeTrackedChanges: () => ({ chat: [['c','x']] }), hasTrackedChanges: x => x.chat.length > 0,
@@ -50,6 +62,40 @@ test('cause3: save loop retries beyond fifth failure and resets its backoff afte
     api.clear(); await api.triggerSave(); expect(api.dirty()).toBe(false)
     await api.triggerSave()
     expect(sleep.mock.calls.at(-1)[0]).toBe(500)
+})
+
+test('timeouts feed only the ten-minute clock, which never shows the dialog over the password prompt and stops on success', async () => {
+    vi.useFakeTimers()
+    try {
+        let waitingForPassword = true
+        const alert = vi.fn()
+        const noAnswer = Object.assign(new Error('no answer'), { name: 'TimeoutError' })
+        const persist = vi.fn().mockRejectedValue(noAnswer)
+        const api = run(`
+            let changed = false, saveInFlight = null, savetrys = 0, saveRetryDelay = 500;
+            const saving = { state: false };
+            const changeTracker = { chat: [], character: [] };
+            ${saveFailureScope()}
+            ${extract('triggerSave')}
+            return { triggerSave };
+        `, { persistTrackedChanges: persist, takeTrackedChanges: () => ({ chat: [['c','x']] }), hasTrackedChanges: x => x.chat.length > 0,
+            requeueTrackedChanges: vi.fn(), alertError: alert, sleep: async () => {}, console: { error: vi.fn() },
+            forageStorage: { realStorage: { isWaitingForPassword: () => waitingForPassword } } })
+        for (let i = 0; i < 9; i++) await api.triggerSave()
+        expect(alert).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(10 * 60_000)
+        expect(alert).not.toHaveBeenCalled()
+        waitingForPassword = false
+        await vi.advanceTimersByTimeAsync(10 * 60_000)
+        expect(alert).toHaveBeenCalledTimes(1)
+        expect(alert).toHaveBeenCalledWith(noAnswer)
+        persist.mockResolvedValueOnce('saved')
+        await api.triggerSave()
+        await vi.advanceTimersByTimeAsync(60 * 60_000)
+        expect(alert).toHaveBeenCalledTimes(1)
+    } finally {
+        vi.useRealTimers()
+    }
 })
 
 test('cause4: 409 fallback rebases same-character remote new chat and preserves local deletion', async () => {
@@ -164,6 +210,7 @@ test.each(['throw', 'retry'])('round2-C-D: main loop joining backoff cannot lose
         let changed = false, saveInFlight = null, savetrys = 0, saveRetryDelay = 500;
         const saving = { state: false };
         const changeTracker = { chat: [], character: [] };
+        ${saveFailureScope()}
         ${extract('triggerSave')}
         return { triggerSave, dirty: () => changed, clear: () => changed = false };
     `, { persistTrackedChanges: persist, takeTrackedChanges: () => ({ chat: [['c','x']] }), hasTrackedChanges: x => x.chat.length > 0,
@@ -249,6 +296,7 @@ test.each(['chat', 'character', 'root'])('round3-5: successful immediate save dr
         ${extract('takeTrackedChanges')}
         ${extract('requeueTrackedChanges')}
         ${extract('requeueChatSave')}
+        ${saveFailureScope()}
         ${extract('triggerSave')}
         ${registration}
         ${immediate}

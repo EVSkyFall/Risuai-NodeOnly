@@ -35,6 +35,7 @@ vi.mock('../../lang', () => ({
 }))
 
 import { DBState, selectedCharID } from '../stores.svelte'
+import { isRequestTimeout } from './requestErrors'
 import { safeStructuredClone } from '../polyfill'
 import {
     applyBotPresetEntryDefaults,
@@ -374,6 +375,7 @@ async function createLiveTabHarness(server: MockServer) {
         CHAT_GUARD_DEBUG_KEY: 'debug',
         console: { warn: () => {}, error: () => {}, log: () => {} },
         performance,
+        isRequestTimeout,
     }
 
     const body = `

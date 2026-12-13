@@ -11,13 +11,14 @@ import DOMPurify from 'dompurify';
 import { additionalChatMenu, additionalFloatingActionButtons, additionalHamburgerMenu, additionalSettingsMenu, alertStore as alertStateStore, bodyIntercepterStore, chatPanelStore, DBState, selectedCharID, type MenuDef } from "src/ts/stores.svelte";
 import { v4 } from "uuid";
 import { sleep } from "src/ts/util";
-import { alertConfirm, alertError, alertNormal, alertNormalWait, notifyWarning } from "src/ts/alert";
+import { alertConfirm, alertError, alertNormal, alertNormalWait, notifyInfo, notifyWarning } from "src/ts/alert";
 import { language } from "src/lang";
 import { checkCharOrder, forageStorage, getFetchLogs } from "src/ts/globalApi.svelte";
+import { fetchLogUrlForPlugin } from "./fetchLogUrl";
 import { changeColorScheme, updateColorScheme, updateTextThemeAndCSS, type ColorScheme } from "src/ts/gui/colorscheme";
 import { get } from "svelte/store";
 import { registerMCPModule, unregisterMCPModule } from "src/ts/process/mcp/pluginmcp";
-import { getInlayAsset } from "src/ts/process/files/inlays";
+import { getInlayAssetForPlugin } from "src/ts/process/files/inlays";
 import { getLLMCache, searchLLMCache } from "src/ts/translator/translator";
 import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser.svelte";
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
@@ -42,6 +43,7 @@ import { tokenize as tokenizerTokenize, tokenizeAccurate as tokenizerTokenizeAcc
 import { getModuleLorebooks } from "src/ts/process/modules";
 import { hydratePluginCharacterSnapshot, hydratePluginDatabaseSnapshot, restorePluginCharacterManifest } from "../pluginCharacterSnapshot";
 import { PLUGIN_CUSTOM_STORAGE_KEY, wantsFullPluginStorage } from "../pluginDbProxy";
+import { createInlayFromData } from "src/ts/process/files/inlays";
 import {
     registerTTSPreprocessor,
     unregisterTTSPreprocessor,
@@ -55,9 +57,11 @@ import {
 } from "src/ts/process/ttsHooks";
 import {
     createPluginPermissionManager,
+    type DbWriteSeedRecord,
     type PluginPermissionDesc,
     type PluginPermissionPresetState,
 } from "./pluginPermissionState";
+import { databaseWriteTarget, describeDbWriteTarget, runGuardedDbWrite, type DbWriteTarget } from "./dbWriteGuard";
 
 export { pluginPermissionDescList } from "./pluginPermissionState";
 export type { PluginPermissionDesc, PluginPermissionPresetState } from "./pluginPermissionState";
@@ -669,12 +673,31 @@ const unloadV3Plugin = async (pluginName: string) => {
 }
 
 const pluginPermissionStateKey = 'cache/plugin-permissions/state.json';
+const dbWriteSeedKey = 'cache/plugin-permissions/dbwrite-seed.json';
 const pluginPermissionManager = createPluginPermissionManager({
     readState: () => readPersistentJson(pluginPermissionStateKey),
     writeState: (state) => writePersistentJson(pluginPermissionStateKey, state),
     removeState: () => removePersistentKey(pluginPermissionStateKey),
     getPluginScript: (pluginName) => DBState.db.plugins?.find(p => p.name === pluginName)?.script,
     hashPluginScript: (script) => hasher(new TextEncoder().encode(script)),
+    dbWriteSeed: {
+        read: async () => {
+            try {
+                return await readPersistentJson<DbWriteSeedRecord>(dbWriteSeedKey)
+            } catch (error) {
+                // Bytes that do not parse never will. Seeding again would grant
+                // plugins installed since, so the record counts as seeding nobody:
+                // those plugins are asked once instead of failing every write.
+                if (error instanceof SyntaxError) {
+                    console.error('[Plugins] dbWrite seed record is unreadable; treating it as empty:', error)
+                    return { seededAt: 0, plugins: [] }
+                }
+                throw error
+            }
+        },
+        write: (record) => writePersistentJson(dbWriteSeedKey, record),
+        installedPlugins: () => (DBState.db.plugins ?? []).map(p => p.name),
+    },
 })
 
 // A fullscreen plugin frame sits above the whole app (z-index 1000), which
@@ -729,22 +752,25 @@ type PluginV3ProviderOptions = PluginV2ProviderOptions & {
 
 export const customV3ProviderMetaStore:LLMModel[] = []
 
+const askPluginPermission = async (pluginName: string, permissionDesc: PluginPermissionDesc) => {
+    let alertTitle =
+        permissionDesc === 'fetchLogs' ? language.fetchLogConsent.replace("{}", pluginName)
+        : permissionDesc === 'db' ? language.getFullDatabaseConsent.replace("{}", pluginName)
+        : permissionDesc === 'dbWrite' ? language.dbWriteConsent.replace("{}", pluginName)
+        : permissionDesc === 'mainDom' ? language.mainDomAccessConsent.replace("{}", pluginName)
+        : permissionDesc === 'replacer' ? language.replacerPermissionConsent.replace("{}", pluginName)
+        : permissionDesc === 'provider' ? language.providerPermissionConsent.replace("{}", pluginName)
+        : permissionDesc === 'sendChat' ? language.sendChatConsent.replace("{}", pluginName)
+        : permissionDesc === 'inlay' ? language.inlayPermissionConsent.replace("{}", pluginName)
+        : `Error`
+    if(alertTitle === 'Error'){
+        return false;
+    }
+    return alertConfirm(alertTitle, { abovePlugin: true })
+}
+
 const getPluginPermission = async (pluginName: string, permissionDesc: PluginPermissionDesc, reconfirm: boolean|'periodically' = false) => {
-    return pluginPermissionManager.getPermission(pluginName, permissionDesc, reconfirm, async () => {
-        let alertTitle =
-            permissionDesc === 'fetchLogs' ? language.fetchLogConsent.replace("{}", pluginName)
-            : permissionDesc === 'db' ? language.getFullDatabaseConsent.replace("{}", pluginName)
-            : permissionDesc === 'mainDom' ? language.mainDomAccessConsent.replace("{}", pluginName)
-            : permissionDesc === 'replacer' ? language.replacerPermissionConsent.replace("{}", pluginName)
-            : permissionDesc === 'provider' ? language.providerPermissionConsent.replace("{}", pluginName)
-            : permissionDesc === 'sendChat' ? language.sendChatConsent.replace("{}", pluginName)
-            : permissionDesc === 'inlay' ? language.inlayPermissionConsent.replace("{}", pluginName)
-            : `Error`
-        if(alertTitle === 'Error'){
-            return false;
-        }
-        return alertConfirm(alertTitle, { abovePlugin: true })
-    })
+    return pluginPermissionManager.getPermission(pluginName, permissionDesc, reconfirm, () => askPluginPermission(pluginName, permissionDesc))
 }
 
 const urlBlacklist = [
@@ -752,6 +778,26 @@ const urlBlacklist = [
     'risuai.net',
     'sionyw.com',
 ]
+
+const assertPluginUrlAllowed = (url: string) => {
+    if(typeof url !== 'string'){
+        throw new Error('Invalid URL');
+    }
+    const hostnames: string[] = [];
+    for(const base of [undefined, location.href]){
+        try {
+            hostnames.push(new URL(url, base).hostname.toLowerCase().replace(/\.+$/, ''));
+        } catch {}
+    }
+    if(hostnames.length === 0){
+        throw new Error('Invalid URL');
+    }
+    for(const blocked of urlBlacklist){
+        if(hostnames.some((hostname) => hostname === blocked || hostname.endsWith('.' + blocked))){
+            throw new Error(`Requests to ${blocked} are blocked for security reasons.`);
+        }
+    }
+}
 
 const authorizationHeaders = [
     'x-api-key',
@@ -788,6 +834,20 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
     const comfyApi = createDefaultComfySandboxApi();
     const getPermission = (permissionDesc: PluginPermissionDesc, reconfirm: boolean|'periodically' = false) =>
         getPluginPermission(plugin.name, permissionDesc, reconfirm)
+    // Database writes need the dbWrite permission (upstream 43e5576df). A write
+    // that had to wait for the dialog is applied after Allow unless a chat it
+    // would replace changed meanwhile; then that one call rejects so the plugin
+    // reads again and retries (see dbWriteGuard.ts).
+    const withDbWrite = <W extends (...args: any[]) => unknown>(target: (...args: Parameters<W>) => DbWriteTarget, write: W) => {
+        return (...args: Parameters<W>): Promise<void> => runGuardedDbWrite({
+            answersWithoutDialog: pluginPermissionManager.answersWithoutDialog(plugin.name, 'dbWrite', 'periodically'),
+            describeTarget: () => describeDbWriteTarget(DBState.db.characters, target(...args)),
+            decide: () => pluginPermissionManager.getPermissionDecision(plugin.name, 'dbWrite', 'periodically', () => askPluginPermission(plugin.name, 'dbWrite')),
+            write: () => write(...args),
+            onTargetChanged: () => notifyInfo(language.dbWriteAllowedNextWrite.replace("{}", plugin.name)),
+        })
+    }
+    const selectedCharacterTarget = (): DbWriteTarget => ({ kind: 'characterById', charId: get(selectedCharID) })
     // Same character as oldApis.getChar/setChar, but with lazy assets filled
     // on read and the manifest kept on an assets-unchanged write (#80).
     const getCharacterForPlugin = async () => {
@@ -806,11 +866,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
         //Old APIs from v2.1
         risuFetch: (url, options) => {
             console.error(`[DEPRECATION WARNING] risuFetch is deprecated and will be removed in future versions. Please use nativeFetch instead.`)
-            for(const blocked of urlBlacklist){
-                if(url.toLowerCase().includes(blocked)){
-                    throw new Error(`Requests to ${blocked} are blocked for security reasons.`);
-                }
-            }
+            assertPluginUrlAllowed(url);
 
             //scan headers
             const headers = options?.headers || {};
@@ -822,11 +878,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
             return oldApis.risuFetch(url, withPluginName(options));
         },
         nativeFetch: (url, options) => {
-            for(const blocked of urlBlacklist){
-                if(url.toLowerCase().includes(blocked)){
-                    throw new Error(`Requests to ${blocked} are blocked for security reasons.`);
-                }
-            }
+            assertPluginUrlAllowed(url);
 
             //scan headers
             const headers = options?.headers || {};
@@ -851,7 +903,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
         },
         tokenizers: () => tokenizerList.map(([id, label]) => ({ id, label })),
         getChar: getCharacterForPlugin,
-        setChar: setCharacterForPlugin,
+        setChar: withDbWrite(selectedCharacterTarget, setCharacterForPlugin),
         addProvider: (name: string, func: (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => Promise<{ success: boolean, content: string | ReadableStream<string> }>, options?: PluginV3ProviderOptions) => {
             console.warn(`[WARN] addProvider is a powerful API that can potentially be unsafe if used incorrectly. addProvider's functionality might be limited or changed in future updates to ensure security. please use other APIs if possible.`);
             let provs = get(customProviderStore)
@@ -951,7 +1003,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
             addPluginUnloadCallback(plugin.name, () => oldApis.removeRisuChatListener(mode, func as any));
         },
         removeRisuChatListener: oldApis.removeRisuChatListener,
-        setDatabaseLite: (newDb: any) => {
+        setDatabaseLite: withDbWrite(databaseWriteTarget, (newDb: any) => {
             if(newDb && Object.hasOwn(newDb, 'plugins')){
                 if(import.meta.env.DEV && !isEqual(newDb.plugins, $state.snapshot(DBState.db.plugins))){
                     console.warn(`Plugin "${plugin.name}" attempted to modify the plugin list using setDatabaseLite. The change was ignored.`);
@@ -963,8 +1015,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
             }
 
             return oldApis.setDatabaseLite(newDb);
-        },
-        setDatabase: oldApis.setDatabase,
+        }),
+        setDatabase: withDbWrite(databaseWriteTarget, oldApis.setDatabase),
         loadPlugins: oldApis.loadPlugins,
         readImage: oldApis.readImage,
         readInlay: async (id: string) => {
@@ -972,7 +1024,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
             if(!conf){
                 return null;
             }
-            return await getInlayAsset(id);
+            return await getInlayAssetForPlugin(id);
         },
         saveAsset: oldApis.saveAsset,
         //Same functionality, but new implementation
@@ -1098,6 +1150,16 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
             }
         },
         getCurrentContextLite: getCurrentContextLite,
+        createInlay: async (data: Uint8Array | string, options?: { name?: string }) => {
+            if(typeof data !== 'string' && !(data instanceof Uint8Array)){
+                throw new Error('data must be a Uint8Array or an image data URI string')
+            }
+            const conf = await getPermission('inlay', 'periodically');
+            if(!conf){
+                return null;
+            }
+            return await createInlayFromData(data, options?.name)
+        },
         getCharacterFromIndex: async (index:number) => {
             const db = DBState.db
             const charIds = Object.keys(db.characters);
@@ -1107,14 +1169,14 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
             }
             return null;
         },
-        setCharacterToIndex: (index:number, char:any) => {
+        setCharacterToIndex: withDbWrite((index:number): DbWriteTarget => ({ kind: 'characterAtIndex', characterIndex: index }), (index:number, char:any) => {
             const db = DBState.db
             const charIds = Object.keys(db.characters);
             const charId = charIds[index];
             if(charId){
                 DBState.db.characters[charId] = restorePluginCharacterManifest(char, db.characters[charId])
             }
-        },
+        }),
         getChatFromIndex: async (characterIndex:number, chatIndex:number) => {
             const db = DBState.db
             const charIds = Object.keys(db.characters);
@@ -1178,7 +1240,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
 
             return (await processScriptFull(char, parsed, 'editprocess', chatID, cbsConditions)).data;
         },
-        setChatToIndex: async (characterIndex:number, chatIndex:number, chat:any) => {
+        setChatToIndex: withDbWrite((characterIndex:number, chatIndex:number): DbWriteTarget => ({ kind: 'chat', characterIndex, chatIndex }), async (characterIndex:number, chatIndex:number, chat:any) => {
             // A placeholder (an unopened chat taken from getCharacter* or
             // getDatabase) has no messages: writing it back would empty the
             // chat. Its contents come from getChatFromIndex.
@@ -1208,7 +1270,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
                     }
                 }
             }
-        },
+        }),
         getCurrentCharacterIndex: () => {
             return get(selectedCharID)
         },
@@ -1231,7 +1293,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
         },
         //New names for character APIs, to match API naming conventions
         getCharacter: getCharacterForPlugin,
-        setCharacter: setCharacterForPlugin,
+        setCharacter: withDbWrite(selectedCharacterTarget, setCharacterForPlugin),
 
         showContainer: (
             //more types may be added in future
@@ -1487,10 +1549,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
             // unchanged from when this came from the in-memory fetch log.
             const unsafeFetchLog = await getFetchLogs()
             return unsafeFetchLog.map(log => {
-
-                const url = new URL(log.url);
                 return {
-                    url: url.origin + url.pathname,
+                    url: fetchLogUrlForPlugin(log.url),
                     body: log.requestBody ?? '',
                     status: log.status,
                     response: log.responseBody,
@@ -1522,7 +1582,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
         },
         checkCharOrder: checkCharOrder,
         requestPluginPermission: (permission:string) => {
-            return getPermission(permission as any);
+            return pluginPermissionManager.requestByName(plugin.name, permission, (permissionDesc) => askPluginPermission(plugin.name, permissionDesc));
         },
         //Internal use APIs
         _getOldKeys: () => {
@@ -1832,6 +1892,12 @@ let v3LoadGeneration = 0;
 const fullStorageHintShown = new Set<string>()
 
 export async function loadV3Plugins(plugins:RisuPlugin[]){
+    // The one-time dbWrite seed takes the plugins installed when the state
+    // first loads after the update. Loading it at boot, not at the first
+    // permission call, keeps a plugin installed later in that session out.
+    void pluginPermissionManager.prepare().catch((error) => {
+        console.error('[Plugins] could not load plugin permission state:', error);
+    });
     const loadGeneration = ++v3LoadGeneration;
     // Snapshot before iterating: unloadV3Plugin splices v3PluginInstances
     // SYNCHRONOUSLY (before its first await), so mapping over the live array

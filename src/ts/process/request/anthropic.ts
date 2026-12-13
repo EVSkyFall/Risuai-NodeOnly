@@ -834,7 +834,10 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                 let text = ''
                 let reader = res.body.getReader()
                 let parserData = ''
-                const decoder = new TextDecoder()
+                // Streaming decode keeps a character split across chunks intact.
+                // Each reconnect starts a new byte stream and gets a new decoder,
+                // so bytes left from a cut stream never join the next one.
+                let decoder = new TextDecoder()
                 const parseEvent = ((e:string) => {
                     try {
                         const parsedData = JSON.parse(e)
@@ -948,7 +951,6 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                 })
                 let breakWhile = false
                 let i = 0;
-                let prevText = ''
                 let streamRetryCount = 0
                 const STREAM_MID_RETRY_MAX = 2
                 while(true){
@@ -970,16 +972,26 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                             break
                         }
                         streamRetryCount = 0 // reset on successful read
-                        parserData += (decoder.decode(value))
+                        parserData += decoder.decode(value, { stream: true })
                         let parts = parserData.split('\n')
+                        // Only complete lines are parsed, each exactly once: the last
+                        // part has no newline yet and waits for the next chunk.
                         for(;i<parts.length-1;i++){
-                            prevText = text
                             if(parts?.[i]?.startsWith('data: ')){
                                 const d = await parseEvent(parts[i].slice(6))
                                 if(d === 'overload'){
+                                    // The overloaded answer is abandoned. Whatever the retry
+                                    // brings (an answer, an error status or a failed request),
+                                    // nothing of it carries over: no text, thought tag, tool
+                                    // run or continuation, and the retry parses from line 0.
                                     parserData = ''
-                                    prevText = ''
                                     text = ''
+                                    i = 0
+                                    thinking = false
+                                    streamToolUseBlocks = []
+                                    currentToolBlock = null
+                                    streamStopReason = null
+                                    streamContentBlocks = []
                                     reader.cancel()
                                     const res = await fetchNative(replacerURL, {
                                         logCategory: 'llm',
@@ -993,20 +1005,20 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                                     })
                             
                                     if(res.status !== 200){
-                                        controller.enqueue({
-                                            "0": await textifyReadableStream(res.body)
-                                        })
+                                        // Shown as a first request's error status is: the body, or
+                                        // the status when it is empty. The enqueue after this loop
+                                        // sends it, so it is the final message.
+                                        text = (await textifyReadableStream(res.body)) || `HTTP ${res.status}`
                                         breakWhile = true
                                         break
                                     }
 
                                     reader = res.body.getReader()
+                                    decoder = new TextDecoder()
                                     break
                                 }
                             }
                         }
-                        i--;
-                        text = prevText
 
                         controller.enqueue({
                             "0": text
@@ -1020,7 +1032,8 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                         if(streamToolUseBlocks.length > 0){
                             console.warn(`[Anthropic Stream] Connection lost (${error?.message || ''}), but ${streamToolUseBlocks.length} tool(s) completed — proceeding with tool execution as if stop_reason=tool_use`)
                             streamStopReason = 'tool_use'
-                            try { reader.cancel() } catch {
+                            // The read failed, so cancel() rejects with that error.
+                            try { void reader.cancel().catch(() => {}) } catch {
                                 throwIfAborted(arg.abortSignal)}
                             break
                         }
@@ -1043,7 +1056,7 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
 
                         if(hasContent){
                             console.warn(`[Anthropic Stream] Connection lost (${error?.message || ''}), attempting continuation-style retry: ${text.length} chars + ${completedBlocks.length} blocks preserved, ${streamRetryCount}/${STREAM_MID_RETRY_MAX} in ${waitMs}ms`)
-                            try { reader.cancel() } catch {
+                            try { void reader.cancel().catch(() => {}) } catch {
                                 throwIfAborted(arg.abortSignal)}
                             await sleep(waitMs)
                             // Build proper multi-turn: assistant with partial content + user "continue" instruction
@@ -1077,6 +1090,7 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                                 })
                                 if(retryRes.status === 200){
                                     reader = retryRes.body.getReader()
+                                    decoder = new TextDecoder()
                                     parserData = ''
                                     // Reset per-stream state but KEEP accumulated text/blocks (will append)
                                     streamStopReason = null
@@ -1095,11 +1109,10 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
 
                         // Full retry fallback
                         console.warn(`[Anthropic Stream] Full retry ${streamRetryCount}/${STREAM_MID_RETRY_MAX} in ${waitMs}ms (had ${text.length} chars, 0 completed tools)`)
-                        try { reader.cancel() } catch {
+                        try { void reader.cancel().catch(() => {}) } catch {
                             throwIfAborted(arg.abortSignal)}
                         text = ''
                         parserData = ''
-                        prevText = ''
                         thinking = false
                         streamToolUseBlocks = []
                         currentToolBlock = null
@@ -1118,6 +1131,7 @@ async function requestClaudeHTTP(replacerURL:string, headers:{[key:string]:strin
                             })
                             if(retryRes.status === 200){
                                 reader = retryRes.body.getReader()
+                                decoder = new TextDecoder()
                                 parserData = ''
                                 continue
                             }

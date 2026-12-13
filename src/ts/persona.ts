@@ -82,7 +82,7 @@ interface PersonaCard {
 }
 
 export async function exportUserPersona(personaIndex?: number) {
-    let db = getDatabase({ snapshot: true })
+    const db = getDatabase()
     const persona = personaIndex === undefined
         ? {
             name: db.username,
@@ -90,7 +90,7 @@ export async function exportUserPersona(personaIndex?: number) {
             note: db.userNote,
             icon: db.userIcon,
         }
-        : db.personas[personaIndex]
+        : { ...db.personas[personaIndex] }
     if (!persona || !persona.name || !persona.personaPrompt) {
         notifyError("username or persona prompt is empty")
         return

@@ -1,6 +1,7 @@
 export const pluginPermissionDescList = [
     'fetchLogs',
     'db',
+    'dbWrite',
     'mainDom',
     'replacer',
     'provider',
@@ -11,6 +12,10 @@ export const pluginPermissionDescList = [
 export type PluginPermissionDesc = (typeof pluginPermissionDescList)[number]
 export type PluginPermissionPresetState = 'granted' | 'denied' | 'unset'
 export type PluginPermissionReconfirm = boolean | 'periodically'
+export type PluginPermissionDecision = { granted: boolean, waited: boolean }
+
+export const isPluginPermissionDesc = (value: unknown): value is PluginPermissionDesc =>
+    (pluginPermissionDescList as readonly unknown[]).includes(value)
 
 type PermissionCacheValue = boolean | number
 
@@ -22,12 +27,29 @@ export type PersistedPluginPermissionState = {
     cacheKeysByPermission?: [string, string[]][]
 }
 
+// The one-time dbWrite Allow for the plugins installed when this permission
+// arrived. It lives under its own key: a tab still running older code rewrites
+// the state file from its own memory (dropping the grants), and resetAll
+// deletes that file; neither can touch this record, so the seed never runs a
+// second time and the seeded plugins keep their Allow.
+export type DbWriteSeedRecord = {
+    seededAt: number
+    plugins: string[]
+}
+
+export type DbWriteSeedDependencies = {
+    read: () => Promise<DbWriteSeedRecord | null>
+    write: (record: DbWriteSeedRecord) => Promise<void>
+    installedPlugins: () => string[]
+}
+
 export type PluginPermissionManagerDependencies = {
     readState: () => Promise<PersistedPluginPermissionState | null>
     writeState: (state: PersistedPluginPermissionState) => Promise<void>
     removeState: () => Promise<void>
     getPluginScript: (pluginName: string) => string | undefined
     hashPluginScript: (script: string | undefined) => Promise<string>
+    dbWriteSeed?: DbWriteSeedDependencies
     now?: () => number
 }
 
@@ -38,7 +60,8 @@ type PermissionResolution = {
     promoted: boolean
 }
 
-// These descriptors use the runtime's deliberately non-sticky denial policy.
+// These descriptors use the runtime's deliberately non-sticky denial policy:
+// a "No" in the dialog is asked again next time, Block in the panel is final.
 // `replacer` also has one legacy non-periodic call site; preset state follows
 // the descriptor-level periodic policy from the settings contract, while the
 // two runtime call modes retain their existing behavior.
@@ -46,7 +69,13 @@ const periodicallyReconfirmedPermissions = new Set<PluginPermissionDesc>([
     'provider',
     'replacer',
     'db',
+    'inlay',
+    'dbWrite',
 ])
+
+/** The reconfirm mode a permission's own API calls use. */
+export const pluginPermissionReconfirmPolicy = (permissionDesc: PluginPermissionDesc): PluginPermissionReconfirm =>
+    periodicallyReconfirmedPermissions.has(permissionDesc) ? 'periodically' : false
 
 const permissionKeyOf = (pluginName: string, permissionDesc: PluginPermissionDesc) =>
     JSON.stringify([pluginName, permissionDesc])
@@ -62,9 +91,17 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
 
     let resetRevision = 0
     let loadPromise: Promise<void> | null = null
+    let loaded = false
     let mutationChain: Promise<unknown> = Promise.resolve()
     // All plugins share one alert surface, so permission prompts must never overlap.
     let dialogChain: Promise<unknown> = Promise.resolve()
+    // Plugins whose dbWrite starts at Allow (DbWriteSeedRecord.plugins).
+    let dbWriteSeeded = new Set<string>()
+    // The seed is loaded apart from the state file: a record that cannot be
+    // read fails dbWrite decisions only (retried by the next call), never the
+    // other permissions.
+    let dbWriteSeedLoaded = !deps.dbWriteSeed
+    let dbWriteSeedPromise: Promise<void> | null = null
 
     const enqueueMutation = <T>(operation: () => Promise<T>): Promise<T> => {
         const run = mutationChain.catch(() => {}).then(operation)
@@ -72,38 +109,104 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         return run
     }
 
+    const hasDbWriteDecision = (pluginName: string) => {
+        const permissionKey = permissionKeyOf(pluginName, 'dbWrite')
+        return permissionGivenPlugins.has(permissionKey) || permissionExplicitDenied.has(permissionKey)
+    }
+
+    // A seeded plugin can never have been shown a dbWrite dialog, so a plain
+    // runtime denial on it is the one older code recorded for the unknown name
+    // without asking; it is dropped, not treated as the user's answer.
+    const applyDbWriteSeed = (pluginNames: Iterable<string>) => {
+        for (const pluginName of pluginNames) {
+            if (!dbWriteSeeded.has(pluginName) || hasDbWriteDecision(pluginName)) continue
+            const permissionKey = permissionKeyOf(pluginName, 'dbWrite')
+            permissionGivenPlugins.add(permissionKey)
+            permissionDeniedPlugins.delete(permissionKey)
+        }
+    }
+
+    const loadDbWriteSeed = async (seed: DbWriteSeedDependencies) => {
+        let record = await seed.read()
+        if (!record) {
+            const plugins = [...new Set(seed.installedPlugins())].filter(name => !hasDbWriteDecision(name))
+            record = { seededAt: now(), plugins }
+            await seed.write(record)
+        }
+        dbWriteSeeded = new Set(Array.isArray(record.plugins) ? record.plugins.filter(name => typeof name === 'string') : [])
+        applyDbWriteSeed(dbWriteSeeded)
+        dbWriteSeedLoaded = true
+    }
+
+    const unseedDbWrite = async (pluginName: string) => {
+        if (!deps.dbWriteSeed || !dbWriteSeeded.has(pluginName)) return
+        dbWriteSeeded.delete(pluginName)
+        const record = await deps.dbWriteSeed.read()
+        await deps.dbWriteSeed.write({
+            seededAt: record?.seededAt ?? now(),
+            plugins: (Array.isArray(record?.plugins) ? record.plugins : []).filter(name => name !== pluginName),
+        })
+    }
+
     const ensureLoaded = async () => {
         if (!loadPromise) {
-            loadPromise = (async () => {
+            const loading = (async () => {
                 const payload = await deps.readState()
-                if (!payload) {
-                    return
-                }
+                if (payload) {
+                    permissionGivenPlugins.clear()
+                    permissionDeniedPlugins.clear()
+                    permissionExplicitDenied.clear()
+                    permissionCache.clear()
+                    cacheKeysByPermission.clear()
 
-                permissionGivenPlugins.clear()
-                permissionDeniedPlugins.clear()
-                permissionExplicitDenied.clear()
-                permissionCache.clear()
-                cacheKeysByPermission.clear()
-
-                for (const key of payload.given ?? []) {
-                    permissionGivenPlugins.add(key)
+                    for (const key of payload.given ?? []) {
+                        permissionGivenPlugins.add(key)
+                    }
+                    for (const key of payload.denied ?? []) {
+                        permissionDeniedPlugins.add(key)
+                    }
+                    for (const key of payload.explicitDenied ?? []) {
+                        permissionExplicitDenied.add(key)
+                    }
+                    for (const [key, value] of payload.cache ?? []) {
+                        permissionCache.set(key, value)
+                    }
+                    for (const [permissionKey, cacheKeys] of payload.cacheKeysByPermission ?? []) {
+                        cacheKeysByPermission.set(permissionKey, new Set(cacheKeys))
+                    }
                 }
-                for (const key of payload.denied ?? []) {
-                    permissionDeniedPlugins.add(key)
-                }
-                for (const key of payload.explicitDenied ?? []) {
-                    permissionExplicitDenied.add(key)
-                }
-                for (const [key, value] of payload.cache ?? []) {
-                    permissionCache.set(key, value)
-                }
-                for (const [permissionKey, cacheKeys] of payload.cacheKeysByPermission ?? []) {
-                    cacheKeysByPermission.set(permissionKey, new Set(cacheKeys))
-                }
+                loaded = true
             })()
+            loadPromise = loading
+            // A failed read is retried by the next call instead of failing
+            // every permission check until the page is reloaded.
+            loading.catch(() => {
+                if (loadPromise === loading) loadPromise = null
+            })
         }
         await loadPromise
+    }
+
+    // Never call from inside enqueueMutation: it queues a mutation itself.
+    const ensureDbWriteSeed = async () => {
+        if (dbWriteSeedLoaded || !deps.dbWriteSeed) return
+        await ensureLoaded()
+        if (!dbWriteSeedPromise) {
+            const seed = deps.dbWriteSeed
+            const seeding = enqueueMutation(async () => {
+                if (!dbWriteSeedLoaded) await loadDbWriteSeed(seed)
+            })
+            dbWriteSeedPromise = seeding
+            seeding.catch(() => {
+                if (dbWriteSeedPromise === seeding) dbWriteSeedPromise = null
+            })
+        }
+        await dbWriteSeedPromise
+    }
+
+    const prepare = async () => {
+        await ensureLoaded()
+        await ensureDbWriteSeed()
     }
 
     const persist = async () => {
@@ -209,6 +312,10 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         permissionRevisions.clear()
         resetRevision++
         loadPromise = Promise.resolve()
+        loaded = true
+        // The seed record is not a response, so a reset returns seeded
+        // plugins to their starting Allow rather than to Ask.
+        applyDbWriteSeed(dbWriteSeeded)
         await deps.removeState()
     })
 
@@ -232,10 +339,20 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         // Clear legacy name-only entries without prefix matching another plugin.
         permissionGivenPlugins.delete(pluginName)
         permissionDeniedPlugins.delete(pluginName)
+        applyDbWriteSeed([pluginName])
         await persist()
     })
 
-    const listStates = (pluginName: string) => enqueueMutation(async () => {
+    const listStates = async (pluginName: string) => {
+        // An unreadable seed record leaves the other rows readable; the
+        // dbWrite row then shows what the state file holds.
+        await ensureDbWriteSeed().catch((error) => {
+            console.error('[Plugins] dbWrite seed record could not be read:', error)
+        })
+        return listStatesLoaded(pluginName)
+    }
+
+    const listStatesLoaded = (pluginName: string) => enqueueMutation(async () => {
         await ensureLoaded()
         const scriptHash = await deps.hashPluginScript(deps.getPluginScript(pluginName))
         const states = {} as Record<PluginPermissionDesc, PluginPermissionPresetState>
@@ -276,7 +393,18 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         return states
     })
 
-    const setPreset = (
+    const setPreset = async (
+        pluginName: string,
+        permissionDesc: PluginPermissionDesc,
+        state: PluginPermissionPresetState,
+    ) => {
+        // A dbWrite choice must see the seed, or a seed loaded later would
+        // put the Allow back over it.
+        if (permissionDesc === 'dbWrite') await ensureDbWriteSeed()
+        return setPresetLoaded(pluginName, permissionDesc, state)
+    }
+
+    const setPresetLoaded = (
         pluginName: string,
         permissionDesc: PluginPermissionDesc,
         state: PluginPermissionPresetState,
@@ -308,26 +436,64 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
             clearPermissionCache(permissionKey, pluginHash)
         }
 
+        // Ask or Block chosen in the panel must outlast a state file rewritten
+        // without it, so the seeded Allow is withdrawn at its source too.
+        if (permissionDesc === 'dbWrite' && state !== 'granted') {
+            await unseedDbWrite(pluginName)
+        }
+
         bumpPermissionRevision(permissionKey)
         await persist()
     })
 
-    const getPermission = async (
+    // In this fork, "periodically" keeps grants permanent but deliberately
+    // bypasses ordinary runtime denials so the next call asks again.
+    const requiresReconfirmFor = (permissionKey: string, reconfirm: PluginPermissionReconfirm) => {
+        if (reconfirm === 'periodically') {
+            return !permissionGivenPlugins.has(permissionKey)
+        }
+        return reconfirm === true
+    }
+
+    /**
+     * True when getPermission is certain to answer from stored state without a
+     * dialog. Synchronous, so a caller can decide before its first await whether
+     * it must remember what the answer may arrive too late for. False when
+     * unsure (state not loaded yet, or a grant still only in the hash cache).
+     */
+    const answersWithoutDialog = (
+        pluginName: string,
+        permissionDesc: PluginPermissionDesc,
+        reconfirm: PluginPermissionReconfirm = false,
+    ) => {
+        if (!loaded || (permissionDesc === 'dbWrite' && !dbWriteSeedLoaded)) return false
+        const permissionKey = permissionKeyOf(pluginName, permissionDesc)
+        if (permissionExplicitDenied.has(permissionKey)) return true
+        const requiresReconfirm = requiresReconfirmFor(permissionKey, reconfirm)
+        return !requiresReconfirm
+            && (permissionGivenPlugins.has(permissionKey) || permissionDeniedPlugins.has(permissionKey))
+    }
+
+    /**
+     * Like getPermission, and also reports whether the answer had to wait for a
+     * dialog (this call's own, or one queued before it). A caller holding data
+     * it built before asking can tell that the data may be stale by then.
+     */
+    const getPermissionDecision = async (
         pluginName: string,
         permissionDesc: PluginPermissionDesc,
         reconfirm: PluginPermissionReconfirm = false,
         requestPermission: () => Promise<boolean>,
-    ) => {
-        await ensureLoaded()
-        const permissionKey = permissionKeyOf(pluginName, permissionDesc)
-        // In this fork, "periodically" keeps grants permanent but deliberately
-        // bypasses ordinary runtime denials so the next call asks again.
-        const computeRequiresReconfirm = () => {
-            if (reconfirm === 'periodically') {
-                return !permissionGivenPlugins.has(permissionKey)
-            }
-            return reconfirm === true
+    ): Promise<PluginPermissionDecision> => {
+        // Plugins can pass any string through requestPluginPermission; a name
+        // this fork does not know is neither asked nor recorded.
+        if (!isPluginPermissionDesc(permissionDesc)) {
+            return { granted: false, waited: false }
         }
+        await ensureLoaded()
+        if (permissionDesc === 'dbWrite') await ensureDbWriteSeed()
+        const permissionKey = permissionKeyOf(pluginName, permissionDesc)
+        const computeRequiresReconfirm = () => requiresReconfirmFor(permissionKey, reconfirm)
 
         const early = await enqueueMutation(() => resolveAndPersistPromotion(
             pluginName,
@@ -335,7 +501,7 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
             computeRequiresReconfirm(),
         ))
         if (early.resolved) {
-            return early.value
+            return { granted: early.value, waited: false }
         }
 
         const showDialog = async (): Promise<boolean> => {
@@ -389,12 +555,42 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
 
         const run = dialogChain.catch(() => {}).then(showDialog)
         dialogChain = run.catch(() => {})
-        return run
+        return { granted: await run, waited: true }
+    }
+
+    const getPermission = async (
+        pluginName: string,
+        permissionDesc: PluginPermissionDesc,
+        reconfirm: PluginPermissionReconfirm = false,
+        requestPermission: () => Promise<boolean>,
+    ) => (await getPermissionDecision(pluginName, permissionDesc, reconfirm, requestPermission)).granted
+
+    /**
+     * requestPluginPermission(name): the same policy as the permission's own
+     * API calls, so after a runtime "No" to a non-sticky permission the up-front
+     * request asks again instead of returning false silently.
+     */
+    const requestByName = async (
+        pluginName: string,
+        permissionName: string,
+        requestPermission: (permissionDesc: PluginPermissionDesc) => Promise<boolean>,
+    ) => {
+        if (!isPluginPermissionDesc(permissionName)) return false
+        return getPermission(
+            pluginName,
+            permissionName,
+            pluginPermissionReconfirmPolicy(permissionName),
+            () => requestPermission(permissionName),
+        )
     }
 
     return {
+        answersWithoutDialog,
         getPermission,
+        getPermissionDecision,
         listStates,
+        prepare,
+        requestByName,
         resetAll,
         resetPlugin,
         setPreset,

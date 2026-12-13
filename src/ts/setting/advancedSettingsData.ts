@@ -186,8 +186,6 @@ export const advancedExperimentalItems: SettingItem[] = [
         classes: 'block mb-1', containerClasses: 'pl-7',
         options: { min: 30, max: 3600, inputClassName: 'w-full', marginBottom: false }
     },
-
-    { type: 'custom', id: 'adv.claudeTokenCalib', componentId: 'ClaudeTokenizerCalibration' },
     {
         id: 'adv.exp.claudeRet', type: 'check', labelKey: 'claudeCachingRetrival', bindKey: 'claudeRetrivalCaching',
         condition: (ctx) => ctx.db.useExperimental, helpKey: 'unrecommendedClaudeCachingRetrival', helpUnrecommended: true, classes: 'mt-4'

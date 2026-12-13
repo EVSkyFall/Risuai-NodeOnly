@@ -36,11 +36,13 @@ import { finalizeIllustrationRootTurn } from "./illustrationJobs/terminalCapture
 import { getActiveHypaV3Preset } from "./memory/memoryPresets"
 import { resolveModelPresetContextBudget } from "./request/contextBudget"
 import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetListHydration";
+import { getSendTarget, saveSendTargetIfHidden } from "./sendTarget";
 import { pluginV2 } from "../plugins/plugins.svelte";
 import { abortGeneration, registerAbort, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, setGenerationStage, startGeneration } from "./generationState";
 import { createMainJobCompletion, prepareMainJobContinuation } from './request/mainJobCompletion';
 import type { JobClaimHandle } from './request/jobFetch';
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
+import { writeContinuedMessage } from "./continueMessage";
 
 export interface OpenAIChat{
     role: 'system'|'user'|'assistant'|'function'
@@ -124,7 +126,17 @@ function promptCbsSources(char:character, chat:Chat):string[] {
     ])]
 }
 
-export async function sendChat(chatProcessIndex = -1,arg:{
+export async function sendChat(chatProcessIndex = -1, arg:Parameters<typeof runSendChat>[1] = {}):Promise<boolean> {
+    const target = getSendTarget()
+    try {
+        return await runSendChat(chatProcessIndex, arg)
+    }
+    finally {
+        if (!arg.preview && !arg.previewPrompt) saveSendTargetIfHidden(target)
+    }
+}
+
+async function runSendChat(chatProcessIndex = -1,arg:{
     chatAdditonalTokens?:number,
     signal?:AbortSignal,
     continue?:boolean,
@@ -354,14 +366,6 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     // included); the global db.aiModel when the main slot is a ModelPreset, as
     // before. Drives the classic prompt-shaping checks below.
     const mainModel = resolveClassicModelId(nowChatroom.chats[selectedChat], 'model') ?? DBState.db.aiModel
-    let caculatedChatTokens = 0
-    if(mainModel.startsWith('gpt')){
-        caculatedChatTokens += 5
-    }
-    else{
-        caculatedChatTokens += 3
-    }
-
     currentChar = nowChatroom
 
     // Everything below runs the synchronous parser (messages, prompt, lorebook,
@@ -373,8 +377,6 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         await raceAbort(() => (hydrateAssetListsForCbs(currentChar, promptCbsSources(currentChar, nowChatroom.chats[selectedChat]))), abortSignal)
     }
 
-    let chatAdditonalTokens = arg.chatAdditonalTokens ?? caculatedChatTokens
-    const tokenizer = new ChatTokenizer(chatAdditonalTokens, mainModel.startsWith('gpt') ? 'noName' : 'name', mainModel)
     let currentChat = runCurrentChatFunction(nowChatroom.chats[selectedChat])
     nowChatroom.chats[selectedChat] = currentChat
     let maxContextTokens = DBState.db.maxContext
@@ -391,25 +393,27 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     // budget (preset.maxContext, default 65000) instead of the global
     // db.maxContext — clamped to the model's context window when known.
     // Without this, a small global maxContext blocks large-context presets.
-    {
-        const mainBinding = resolveChatModelBinding(currentChat, 'model')
-        if (mainBinding.kind === 'modelPreset') {
-            const contextBudget = resolveModelPresetContextBudget(
-                mainBinding.preset,
-                mainBinding.preset.profileSnapshot.limits?.contextWindowTokens,
-            )
-            maxContextTokens = contextBudget.maxContextTokens
-            maxContextSource = contextBudget.source
-            // Reserve output tokens from the preset's own max-output setting
-            // rather than db.maxResponse — the legacy global value can be a
-            // stray figure (e.g. 65535 carried over from an imported prompt
-            // preset) that would eat the whole context window and make even the
-            // first message fail with a false "too much token" error.
-            const presetOut = resolvePresetMaxOutputTokens(mainBinding.preset)
-            if (presetOut !== undefined) maxResponseTokens = presetOut
-            presetVisionCapable = presetSupportsVision(mainBinding.preset)
-        }
+    const mainBinding = resolveChatModelBinding(currentChat, 'model')
+    if (mainBinding.kind === 'modelPreset') {
+        const contextBudget = resolveModelPresetContextBudget(
+            mainBinding.preset,
+            mainBinding.preset.profileSnapshot.limits?.contextWindowTokens,
+        )
+        maxContextTokens = contextBudget.maxContextTokens
+        maxContextSource = contextBudget.source
+        // Reserve output tokens from the preset's own max-output setting
+        // rather than db.maxResponse — the legacy global value can be a
+        // stray figure (e.g. 65535 carried over from an imported prompt
+        // preset) that would eat the whole context window and make even the
+        // first message fail with a false "too much token" error.
+        const presetOut = resolvePresetMaxOutputTokens(mainBinding.preset)
+        if (presetOut !== undefined) maxResponseTokens = presetOut
+        presetVisionCapable = presetSupportsVision(mainBinding.preset)
     }
+    const tokenizer = mainBinding.kind === 'modelPreset'
+        ? ChatTokenizer.forPreset(mainBinding.preset, arg.chatAdditonalTokens, presetVisionCapable)
+        : new ChatTokenizer(arg.chatAdditonalTokens ?? (mainModel.startsWith('gpt') ? 5 : 3),
+            mainModel.startsWith('gpt') ? 'noName' : 'name', mainModel)
 
     let formated:OpenAIChat[] = []
     let biases:[string,number][] = []
@@ -1928,17 +1932,15 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             result = inlayResult.text
             emoChanged = result2.emoChanged
             if(i === 0 && arg.continue){
-                DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex] = {
+                // In place, keeping the original chatId — see the continue restamp note.
+                writeContinuedMessage(DBState.db.characters[selectedChar].chats[selectedChat].message, msgIndex, {
                     role: 'char',
                     data: result,
                     saying: currentChar.chaId,
                     time: Date.now(),
                     generationInfo,
                     promptInfo,
-                    // Keep the original message identity: older jobs match on it
-                    // (jobRecovery secondary match) — see the continue restamp note.
-                    chatId: DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]?.chatId ?? generationId,
-                }
+                }, generationId)
                 terminalMessageReference = DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]
                 if(inlayResult.promise){
                     const p = await raceAbort(() => (inlayResult.promise), abortSignal)

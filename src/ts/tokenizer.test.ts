@@ -30,7 +30,6 @@ vi.mock("./plugins/plugins.svelte", () => ({
 }));
 vi.mock("./process/files/inlays", () => ({ supportsInlayImage: () => false }));
 vi.mock("./parser/parser.svelte", () => ({ risuChatParser: (data: string) => data }));
-vi.mock("./process/models/local", () => ({ tokenizeGGUFModel: async () => [] }));
 vi.mock("./globalApi.svelte", () => ({ globalFetch: async () => ({ ok: false }) }));
 vi.mock("./storage/persistentKv", () => ({
     makeHashedStorageKey: async (prefix: string, key: string) => prefix + key,
@@ -60,7 +59,7 @@ vi.stubGlobal("fetch", async (url: string) => {
     };
 });
 
-import { encode, encodeWithTokenizer, strongBan } from "./tokenizer";
+import { ChatTokenizer, encode, encodeWithTokenizer, strongBan } from "./tokenizer";
 
 const sample = "안녕하세요, 오늘은 날씨가 정말 좋네요. 你好，世界。こんにちは。Hello, world!";
 const ids = async (tokens: Promise<ArrayLike<number>>) => Array.from(await tokens);
@@ -132,9 +131,98 @@ describe("strongBan cache", () => {
     });
 });
 
+describe("tiktoken special token text (#110)", () => {
+    // Chat text can contain these strings literally (pasted prompts, model output).
+    const text = "before <|endoftext|> middle <|im_start|> after";
+
+    it("counts cl100k special token strings as ordinary text instead of throwing", async () => {
+        const tokens = await ids(encodeWithTokenizer(text, "tik"));
+        expect(tokens.length).toBeGreaterThan(6);
+        // 100257 is <|endoftext|> as a single special token in cl100k
+        expect(tokens).not.toContain(100257);
+    });
+
+    it("counts o200k special token strings as ordinary text instead of throwing", async () => {
+        database.aiModel = "o200k-test";
+        modelTokenizers.set("o200k-test", LLMTokenizer.tiktokenO200Base);
+
+        const tokens = await ids(encode(text));
+        expect(tokens.length).toBeGreaterThan(6);
+        // 199999 is <|endoftext|> as a single special token in o200k
+        expect(tokens).not.toContain(199999);
+    });
+});
+
 describe("gemma tokenizer", () => {
     it("uses the Gemma 3 vocab", async () => {
         // 9259 "Hello", 1902 "▁world" in the 262k Gemma 3 vocab
         expect(await ids(encodeWithTokenizer("Hello world", "gemma"))).toEqual([9259, 1902]);
     });
 });
+
+describe("claude tokenizer", () => {
+    it("counts with the bundled claude.json and ignores per-language factors left in old saves", async () => {
+        const legacy = database as typeof database & Record<string, number>;
+        legacy.claudeTokenizerFactorKO = 1.5;
+        legacy.claudeTokenizerFactorEN = 1.5;
+        legacy.claudeTokenizerFactorJP = 1.5;
+        try {
+            const tokens = await ids(encodeWithTokenizer(sample, "claude"));
+            expect(tokens.length).toBeGreaterThan(0);
+            // A scaled count used to come back as a zero-filled array.
+            expect(tokens.some((id) => id !== 0)).toBe(true);
+
+            database.aiModel = "claude-test";
+            modelTokenizers.set("claude-test", LLMTokenizer.Claude);
+            expect(await ids(encode(sample))).toEqual(tokens);
+
+            const anthropic = {
+                tokenizerOverride: "", userValues: {},
+                profileSnapshot: { adapterKind: "anthropic-messages", modelId: "claude", recommendedTokenizer: "", schema: [] },
+            } as unknown as import("./preset/types").ModelPreset;
+            expect(await ChatTokenizer.forPreset(anthropic, 0).tokenizeChat({ role: "user", content: sample })).toBe(tokens.length);
+        } finally {
+            delete legacy.claudeTokenizerFactorKO;
+            delete legacy.claudeTokenizerFactorEN;
+            delete legacy.claudeTokenizerFactorJP;
+        }
+    });
+});
+
+describe("model preset chat counts", () => {
+    const preset = (override = "", recommended = "gemma", adapterKind = "google-gemini") => ({
+        tokenizerOverride: override, userValues: {},
+        profileSnapshot: { adapterKind, modelId: "gemini", recommendedTokenizer: recommended, schema: [] },
+    } as unknown as import("./preset/types").ModelPreset)
+    const message = { role: "user" as const, content: sample }
+
+    it("uses Auto, then an explicit override, without reusing the wrong cached count", async () => {
+        database.useTokenizerCaching = true
+        try {
+            database.customTokenizer = "llama3"
+            database.aiModel = "gpt-4o"
+            const gemma = (await encodeWithTokenizer(sample, "gemma")).length
+            const llama = (await encodeWithTokenizer(sample, "llama3")).length
+            expect(gemma).not.toBe(llama)
+            expect(await ChatTokenizer.forPreset(preset()).tokenizeChat(message)).toBe(gemma + 3)
+            database.aiModel = "reverse_proxy"
+            expect(await ChatTokenizer.forPreset(preset()).tokenizeChat(message)).toBe(gemma + 3)
+            expect(await ChatTokenizer.forPreset(preset("llama3")).tokenizeChat(message)).toBe(llama + 3)
+            expect(await ChatTokenizer.forPreset(preset("", ""), 0).tokenizeChat(message)).toBe(llama)
+        } finally { database.useTokenizerCaching = false }
+    })
+
+    it("matches the classic custom tik vocabulary without changing the cl100k API", async () => {
+        database.customTokenizer = "tik"
+        const expected = (await encode(sample, "openrouter")).length
+        expect(expected).not.toBe((await encodeWithTokenizer(sample, "tik")).length)
+        expect(await ChatTokenizer.forPreset(preset("tik"), 0).tokenizeChat(message)).toBe(expected)
+    })
+
+    it("uses the adapter default for content, names and thoughts when no setting exists", async () => {
+        const count = (await encodeWithTokenizer(sample, "gemma")).length
+        expect(await ChatTokenizer.forPreset(preset("", ""), 0).tokenizeChat({
+            ...message, name: sample, thoughts: [sample],
+        }, { countThoughts: true })).toBe(count * 3 + 2)
+    })
+})

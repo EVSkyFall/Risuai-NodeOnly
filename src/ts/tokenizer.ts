@@ -1,10 +1,11 @@
+import type { ModelPreset, RegistryTokenizer } from "./preset/types";
+import { resolveWireModelId } from "./preset/adapter/wireInvariants";
 import type { Tiktoken } from "@dqbd/tiktoken";
 import type { Tokenizer } from "@mlc-ai/web-tokenizers";
 import { type character, type Chat, getCurrentCharacter, getDatabase } from "./storage/database.svelte";
 import type { MultiModal, OpenAIChat } from "./process/index.svelte";
 import { supportsInlayImage } from "./process/files/inlays";
 import { risuChatParser } from "./parser/parser.svelte";
-import { tokenizeGGUFModel } from "./process/models/local";
 import { globalFetch } from "./globalApi.svelte";
 import { getModelInfo, LLMTokenizer, type LLMModel } from "./model/modellist";
 import { pluginV2 } from "./plugins/plugins.svelte";
@@ -15,60 +16,6 @@ const MAX_CACHE_SIZE = 1500;
 
 const encodeCache = new LRUMap<string, number[] | Uint32Array | Int32Array>(MAX_CACHE_SIZE);
 
-// ─── Claude tokenizer: bundled claude.json scaled per language ──────────────
-//
-// claude.json predates the Claude 3+/4.x vocabularies and under-counts them by
-// a margin that depends on the script. The per-language factors carry that
-// correction. They were calibrated against Anthropic's count_tokens API while
-// that mode existed and are fixed values now; counting never touches the
-// network, so the same text always yields the same count within a send.
-//
-// Languages detected: 'ko' (hangul ≥15%), 'jp' (kana ≥5%), 'en' (default).
-// CJK-only ambiguous text falls into 'en' since Han alone can't disambiguate JP/ZH.
-
-type ClaudeLang = 'ko' | 'en' | 'jp'
-
-function detectLang(text: string): ClaudeLang {
-    let hangul = 0, kana = 0, total = 0
-    const sample = text.length > 2000 ? text.slice(0, 2000) : text
-    for (let i = 0; i < sample.length; i++) {
-        const code = sample.charCodeAt(i)
-        if (code >= 0x3041 && code <= 0x30FF) kana++
-        else if (code >= 0xAC00 && code <= 0xD7A3) hangul++
-        if (code > 32) total++
-    }
-    if (total === 0) return 'en'
-    if (hangul / total > 0.15) return 'ko'
-    if (kana / total > 0.05) return 'jp'
-    return 'en'
-}
-
-function getLangFactor(db: any, lang: ClaudeLang): number {
-    const f = lang === 'ko' ? db.claudeTokenizerFactorKO
-        : lang === 'jp' ? db.claudeTokenizerFactorJP
-        : db.claudeTokenizerFactorEN
-    if (!f || !isFinite(f) || f <= 0) return 1.0
-    return f
-}
-
-function claudeFactorsCacheKey(db: any): string {
-    return `${getLangFactor(db, 'ko')}/${getLangFactor(db, 'en')}/${getLangFactor(db, 'jp')}`
-}
-
-/**
- * Returns token ids when no correction applies; otherwise an array whose
- * `length` is the corrected count (the ids of a scaled count do not exist).
- */
-async function tokenizeClaude(text: string): Promise<Uint32Array | number[] | Int32Array> {
-    if (!text) return new Uint32Array(0)
-    // Read before awaiting so the count matches the factors in encode()'s cache key.
-    const factor = getLangFactor(getDatabase(), detectLang(text))
-    const local = await tokenizeWebTokenizers(text, 'claude')
-    if (factor === 1) return local
-    const scaled = Math.round(local.length * factor)
-    return new Uint32Array(local.length > 0 ? Math.max(1, scaled) : 0)
-}
-
 function getHash(
     data: string,
     aiModel: string,
@@ -76,10 +23,9 @@ function getHash(
     currentPluginProvider: string,
     googleClaudeTokenizing: boolean,
     modelInfo: LLMModel,
-    pluginTokenizer: string,
-    claudeFactors: string
+    pluginTokenizer: string
 ): string {
-    const combined = `${data}::${aiModel}::${customTokenizer}::${currentPluginProvider}::${googleClaudeTokenizing ? '1' : '0'}::${modelInfo.tokenizer}::${pluginTokenizer}::${claudeFactors}`;
+    const combined = `${data}::${aiModel}::${customTokenizer}::${currentPluginProvider}::${googleClaudeTokenizing ? '1' : '0'}::${modelInfo.tokenizer}::${pluginTokenizer}`;
     return combined;
 }
 
@@ -106,7 +52,7 @@ export async function encodeWithTokenizer(data: string, tokenizerType: string): 
         case 'novelai':
             return await tokenizeWebTokenizers(data, 'novelai');
         case 'claude':
-            return await tokenizeClaude(data);
+            return await tokenizeWebTokenizers(data, 'claude');
         case 'llama':
             return await tokenizeWebTokenizers(data, 'llama');
         case 'llama3':
@@ -141,8 +87,7 @@ export async function encode(data:string, modelId?:string):Promise<(number[]|Uin
             db.currentPluginProvider,
             db.googleClaudeTokenizing,
             modelInfo,
-            pluginTokenizer,
-            claudeFactorsCacheKey(db)
+            pluginTokenizer
         );
         const cachedResult = encodeCache.get(cacheKey);
         if (cachedResult !== undefined) {
@@ -161,7 +106,7 @@ export async function encode(data:string, modelId?:string):Promise<(number[]|Uin
             case 'novelai':
                 result = await tokenizeWebTokenizers(data, 'novelai'); break;
             case 'claude':
-                result = await tokenizeClaude(data); break;
+                result = await tokenizeWebTokenizers(data, 'claude'); break;
             case 'novellist':
                 result = await tokenizeWebTokenizers(data, 'novellist'); break;
             case 'llama3':
@@ -184,7 +129,7 @@ export async function encode(data:string, modelId?:string):Promise<(number[]|Uin
             case 'novelai':
                 result = await tokenizeWebTokenizers(data, 'novelai'); break;
             case 'claude':
-                result = await tokenizeClaude(data); break;
+                result = await tokenizeWebTokenizers(data, 'claude'); break;
             case 'novellist':
                 result = await tokenizeWebTokenizers(data, 'novellist'); break;
             case 'llama3':
@@ -209,15 +154,13 @@ export async function encode(data:string, modelId?:string):Promise<(number[]|Uin
         if(modelInfo.tokenizer === LLMTokenizer.NovelList){
             result = await tokenizeWebTokenizers(data, 'novellist');
         } else if(modelInfo.tokenizer === LLMTokenizer.Claude){
-            result = await tokenizeClaude(data);
+            result = await tokenizeWebTokenizers(data, 'claude');
         } else if(modelInfo.tokenizer === LLMTokenizer.NovelAI){
             result = await tokenizeWebTokenizers(data, 'novelai');
         } else if(modelInfo.tokenizer === LLMTokenizer.Mistral){
             result = await tokenizeWebTokenizers(data, 'mistral');
         } else if(modelInfo.tokenizer === LLMTokenizer.Llama){
             result = await tokenizeWebTokenizers(data, 'llama');
-        } else if(modelInfo.tokenizer === LLMTokenizer.Local){
-            result = await tokenizeGGUFModel(data);
         } else if(modelInfo.tokenizer === LLMTokenizer.tiktokenO200Base){
             result = await tikJS(data, 'o200k_base');
         } else if(modelInfo.tokenizer === LLMTokenizer.GoogleCloud && db.googleClaudeTokenizing){
@@ -315,7 +258,9 @@ async function tikJS(text:string, model='cl100k_base') {
         tikParsers.set(model, pending)
         pending.catch(() => tikParsers.delete(model))
     }
-    return (await pending).encode(text)
+    // Count special token strings such as <|endoftext|> as plain text: by default
+    // tiktoken throws on them, which stopped generation when a chat contained one (#110).
+    return (await pending).encode(text, [], [])
 }
 
 async function geminiTokenizer(text:string) {
@@ -422,6 +367,39 @@ export class ChatTokenizer {
     private chatAdditionalTokens:number
     private useName:'name'|'noName'
     private modelId?:string
+    private presetTokenizer?: RegistryTokenizer
+    private presetVision?: boolean
+
+    static forPreset(preset: ModelPreset, additionalTokens?: number, vision = false) {
+        const profile = preset.profileSnapshot
+        let modelId: string
+        // Leave invalid preset diagnostics to the request adapter.
+        try { modelId = resolveWireModelId(preset) }
+        catch { modelId = profile.modelId || '' }
+        const gpt = modelId.startsWith('gpt')
+        const counter = new ChatTokenizer(additionalTokens ?? (gpt ? 5 : 3), gpt ? 'noName' : 'name')
+        // The editor stores Auto as an empty string. Skip unknown legacy values too.
+        const choices = [preset.tokenizerOverride, profile.recommendedTokenizer, getDatabase().customTokenizer]
+        counter.presetTokenizer = choices.find((value): value is RegistryTokenizer =>
+            tokenizerList.some(([key]) => key === value))
+            ?? (profile.adapterKind === 'google-gemini' ? 'gemma'
+                : profile.adapterKind === 'anthropic-messages' ? 'claude' : 'tik')
+        counter.presetVision = vision
+        return counter
+    }
+
+    private async countText(text: string) {
+        const tokenizer = this.presetTokenizer
+        if (!tokenizer) return (await encode(text, this.modelId)).length
+        const key = getDatabase().useTokenizerCaching ? 'preset:' + tokenizer + ':' + text : null
+        const cached = key && encodeCache.get(key)
+        if (cached) return cached.length
+        // Match the custom model path. encodeWithTokenizer('tik') is a separate
+        // public API whose existing cl100k behavior must stay stable.
+        const tokens = tokenizer === 'tik' ? await tikJS(text, 'o200k_base') : await encodeWithTokenizer(text, tokenizer)
+        if (key) encodeCache.set(key, tokens)
+        return tokens.length
+    }
 
     // `modelId`: the classic model the counted prompt is sent to; defaults to
     // the global db.aiModel inside encode.
@@ -433,9 +411,9 @@ export class ChatTokenizer {
     async tokenizeChat(data:OpenAIChat, args:{
         countThoughts?:boolean,
     } = {}) {
-        let encoded = (await encode(data.content, this.modelId)).length + this.chatAdditionalTokens
+        let encoded = (await this.countText(data.content)) + this.chatAdditionalTokens
         if(data.name && this.useName ==='name'){
-            encoded += (await encode(data.name, this.modelId)).length + 1
+            encoded += (await this.countText(data.name)) + 1
         }
         if(data.multimodals && data.multimodals.length > 0){
             for(const multimodal of data.multimodals){
@@ -444,7 +422,7 @@ export class ChatTokenizer {
         }
         if(data.thoughts && data.thoughts.length > 0 && args.countThoughts){
             for(const thought of data.thoughts){
-                encoded += (await encode(thought, this.modelId)).length + 1
+                encoded += (await this.countText(thought)) + 1
             }
         }
         return encoded
@@ -459,7 +437,7 @@ export class ChatTokenizer {
 
     tokenizeMultiModal(data:MultiModal){
         const db = getDatabase()
-        if(!supportsInlayImage()){
+        if(!(this.presetVision ?? supportsInlayImage())){
             return this.chatAdditionalTokens
         }
         if(db.gptVisionQuality === 'low'){
@@ -533,8 +511,7 @@ export async function strongBan(data:string, bias:{[key:number]:number}) {
         db.currentPluginProvider,
         db.googleClaudeTokenizing,
         getModelInfo(db.aiModel),
-        pluginTokenizer,
-        claudeFactorsCacheKey(db)
+        pluginTokenizer
     )
     const cached = await getPersistedStrongBan(cacheKey)
     if(cached){
