@@ -856,6 +856,25 @@ describe('dbWrite seed for plugins installed at the update', () => {
         expect(prompt).not.toHaveBeenCalled()
     })
 
+    it('a reset retries a seed load that failed at boot, after the reset', async () => {
+        const harness = makeHarness({
+            given: [permissionKeyOf('A', 'dbWrite')],
+            denied: [],
+            explicitDenied: [],
+            cache: [],
+        }, { installed: ['A', 'B'] })
+        harness.failSeedReads(1)
+        await expect(harness.manager.prepare()).rejects.toThrow('seed read failed')
+        expect(harness.manager.answersWithoutDialog('B', 'dbWrite', 'periodically')).toBe(false)
+
+        // Nothing else asks for the seed: the reset's retry loads it, after A's
+        // own Allow was cleared, so the new record lists A as well.
+        await harness.manager.resetPlugin('A')
+        await waitFor(() => harness.manager.answersWithoutDialog('B', 'dbWrite', 'periodically'))
+        expect(harness.getSeedRecord()!.plugins).toEqual(['A', 'B'])
+        expect(harness.manager.answersWithoutDialog('A', 'dbWrite', 'periodically')).toBe(true)
+    })
+
     it('a reset-all waits for every earlier choice, and a later choice waits for it', async () => {
         const harness = makeHarness(undefined, { installed: ['A', 'B'] })
         const release = harness.holdSeedReads()

@@ -106,9 +106,11 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
     let dbWriteSeedPromise: Promise<void> | null = null
     // A plugin's preset choices and resets run one at a time, in call order,
     // so a reset always lands after a choice made before it (seed withdrawal
-    // included), and one plugin waiting on the seed record never holds up
-    // another plugin. A reset-all waits for every choice made before it, and
-    // choices made after it wait for it.
+    // included). A reset-all waits for every choice made before it, and
+    // choices made after it wait for it. Different plugins have separate
+    // turns; the one thing they share is the seed record file, so a plugin
+    // whose Ask or Block withdraws it from the record waits behind another
+    // plugin's withdrawal that is still writing.
     const pluginTurns = new Map<string, Promise<unknown>>()
     let resetAllTail: Promise<unknown> | null = null
     // Withdrawals from the seed record are a read-modify-write of one file:
@@ -326,8 +328,10 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         return resolution
     }
 
-    // A reset retries a seed load that failed, without waiting for it: seeded
-    // plugins get their Allow back once the record is read.
+    // After a reset, a seed load that failed is tried again, without waiting
+    // for it: seeded plugins get their Allow back once the record is read.
+    // Started after the reset, so a record created by this load already sees
+    // the choices the reset cleared.
     const retrySeedLoad = () => {
         void ensureDbWriteSeed().catch((error) => {
             console.error('[Plugins] dbWrite seed record could not be read:', error)
@@ -352,10 +356,7 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
 
     const resetAll = () => {
         const earlier = [...pluginTurns.values(), ...(resetAllTail ? [resetAllTail] : [])]
-        const work = () => {
-            retrySeedLoad()
-            return resetAllLoaded()
-        }
+        const work = () => resetAllLoaded().finally(retrySeedLoad)
         const run = earlier.length === 0
             ? work()
             : Promise.all(earlier.map(turn => turn.catch(() => {}))).then(work)
@@ -384,10 +385,9 @@ export function createPluginPermissionManager(deps: PluginPermissionManagerDepen
         await deps.removeState()
     })
 
-    const resetPlugin = (pluginName: string) => inPluginTurn(pluginName, () => {
-        retrySeedLoad()
-        return resetPluginLoaded(pluginName)
-    })
+    const resetPlugin = (pluginName: string) => inPluginTurn(pluginName, () => (
+        resetPluginLoaded(pluginName).finally(retrySeedLoad)
+    ))
 
     const resetPluginLoaded = (pluginName: string) => enqueueMutation(async () => {
         await ensureLoaded()
