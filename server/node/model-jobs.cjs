@@ -464,13 +464,16 @@ function createModelJobs(opts = {}) {
         ws.on('error', (err) => { writeError = writeError || err; });
         let error = null;
         try {
-            const upstream = await requestUpstreamStream(arg.targetUrl, {
+            const request = {
                 method: arg.method,
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,
                 timeoutMs: arg.timeoutMs,
                 signal: job.controller.signal
-            });
+            };
+            const upstream = arg.adapterKind === 'chatgpt'
+                ? await opts.chatGPTJob(request)
+                : await requestUpstreamStream(arg.targetUrl, request);
             const contentType = upstream.headers['content-type'] || null;
             stmtSetUpstream.run(upstream.status, contentType, job.id);
             for await (const chunk of upstream.body) {
@@ -579,6 +582,7 @@ function createModelJobs(opts = {}) {
         fs.closeSync(fs.openSync(journalPath(jobId), 'w'));
 
         const runPromise = runJob(job, {
+            adapterKind: arg.adapterKind,
             targetUrl,
             method,
             headers: normalizeUpstreamHeaders(arg.headers),

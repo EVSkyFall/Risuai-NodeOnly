@@ -174,6 +174,7 @@
                 profileUpdatedAt: profile.updatedAt,
             },
             userValues: seedDefaults(snapshot),
+            ...(snapshot.adapterKind === 'chatgpt' && { useStreaming: true }),
             createdAt: Date.now(),
             updatedAt: Date.now(),
         };

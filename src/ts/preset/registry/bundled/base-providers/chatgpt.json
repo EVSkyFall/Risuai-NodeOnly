@@ -1,0 +1,32 @@
+{
+  "id": "chatgpt",
+  "version": 1,
+  "displayName": "ChatGPT",
+  "adapterKind": "chatgpt",
+  "authKinds": ["none"],
+  "endpointKinds": ["static"],
+  "requestSchema": [
+    {
+      "key": "chatGPTConnection", "type": "string", "label": "ChatGPT",
+      "mapsTo": { "target": "custom", "path": "chatGPTConnection" }
+    },
+    {
+      "key": "modelId", "type": "string", "label": "Model ID",
+      "mapsTo": { "target": "body", "path": "model" }
+    },
+    {
+      "key": "reasoningEffort", "type": "string", "label": "Reasoning effort",
+      "mapsTo": { "target": "body", "path": "reasoning.effort" }
+    }
+  ],
+  "uiSchema": {
+    "groups": [],
+    "fields": [
+      { "key": "chatGPTConnection", "widget": "text", "visibility": "hidden" },
+      { "key": "modelId", "widget": "text", "visibility": "hidden" },
+      { "key": "reasoningEffort", "widget": "text", "visibility": "advanced" }
+    ]
+  },
+  "capabilities": ["streaming", "vision", "json", "reasoning"],
+  "sourceUrls": ["https://developers.openai.com/siwc/token-sharing-open-source"]
+}

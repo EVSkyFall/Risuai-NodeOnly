@@ -2355,6 +2355,7 @@ export function normalizeChat(chat: Partial<Chat>): Chat {
 
 export interface Chat{
     message: Message[]
+    pendingReroll?: { generationId: string, tail: Message[], after?: string }
     note:string
     name:string
     localLore: loreBook[]

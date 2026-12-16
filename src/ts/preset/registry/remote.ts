@@ -247,7 +247,14 @@ export async function syncRemoteRegistry(force = false): Promise<SyncResult> {
 export function getOfficialRegistry(): RegistryCache {
     const remote = DBState.db.modelProfileRegistryCache?.registries?.[getBundledRegistryId()]
     if (remote?.profiles && Object.keys(remote.profiles).length > 0) {
-        return { schemaVersion: 4, registries: { [getBundledRegistryId()]: remote } }
+        // This profile is shipped with the Node server. The upstream catalog does not own it.
+        const local = loadBundledRegistry().registries[getBundledRegistryId()]
+        const entry = {
+            ...remote,
+            profiles: { ...remote.profiles, 'chatgpt:plan': local.profiles['chatgpt:plan'] },
+            baseProviders: { ...remote.baseProviders, chatgpt: local.baseProviders.chatgpt },
+        }
+        return { schemaVersion: 4, registries: { [getBundledRegistryId()]: entry } }
     }
     return loadBundledRegistry()
 }

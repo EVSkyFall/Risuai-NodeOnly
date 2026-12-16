@@ -1627,7 +1627,7 @@ function changesDataDuringAccountImport(req) {
     if (!route.startsWith('/api/')) return false;
     if (route === '/api/remove') return true;
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return false;
-    if (route.startsWith('/api/risu-account/') || ACCOUNT_IMPORT_OPEN_ROUTES.has(route)) return false;
+    if (route.startsWith('/api/risu-account/') || route.startsWith('/api/model-preset/chatgpt/') || ACCOUNT_IMPORT_OPEN_ROUTES.has(route)) return false;
     return !(route.startsWith('/api/mcp/') && /\/(get|list)$/.test(route));
 }
 app.use((req, res, next) => {
@@ -4923,7 +4923,9 @@ app.delete('/proxy-stream-jobs/:jobId', async (req, res) => {
 // that disconnects mid-generation can recover the response. All logic lives
 // in model-jobs.cjs; registers /api/model-jobs* with /proxy2-level auth.
 const { createModelJobs } = require('./model-jobs.cjs');
-const modelJobs = createModelJobs({ saveDir: savePath, logger });
+const chatGPT = require('./chatgpt.cjs').createChatGPT({ directory: path.join(savePath, '.chatgpt') });
+chatGPT.registerRoutes(app, checkAuth);
+const modelJobs = createModelJobs({ saveDir: savePath, logger, chatGPTJob: chatGPT.job });
 modelJobs.registerRoutes(app, { auth: checkProxyAuth });
 
 // app.get('/api/password', async(req, res)=> {

@@ -1,0 +1,18 @@
+{
+  "id": "chatgpt:plan",
+  "version": 1,
+  "displayName": "ChatGPT",
+  "providerBaseId": "chatgpt",
+  "description": "Sign in with ChatGPT to use your plan and choose a model.",
+  "descriptionI18n": { "ko": "ChatGPT에 로그인해 구독으로 사용할 모델을 선택하세요." },
+  "modelId": "",
+  "endpoint": { "kind": "static", "url": "https://api.openai.com/v1/responses" },
+  "auth": { "kind": "none", "fields": [] },
+  "defaults": {},
+  "schema": [],
+  "uiSchema": { "groups": [], "fields": [] },
+  "recommendedTokenizer": "tik",
+  "sourceUrls": ["https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference"],
+  "tags": ["openai", "chatgpt", "oauth"],
+  "profileStatus": "current"
+}

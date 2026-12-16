@@ -357,5 +357,7 @@ describe('getOfficialRegistry', () => {
         const reg = getOfficialRegistry()
         expect(Object.keys(reg.registries)).toEqual([getBundledRegistryId()])
         expect(reg.registries[getBundledRegistryId()]?.profiles?.['openai:gpt']).toBeTruthy()
+        expect(reg.registries[getBundledRegistryId()].profiles['chatgpt:plan'].providerBaseId).toBe('chatgpt')
+        expect(reg.registries[getBundledRegistryId()].baseProviders.chatgpt.adapterKind).toBe('chatgpt')
     })
 })

@@ -23,6 +23,7 @@
     import { DBState, openModelProfileBrowser, modelProfileReplaceTarget, openModelPresetEditId, ModelPresetListTabIndex } from "src/ts/stores.svelte";
     import { alertConfirm, notifySuccess } from "src/ts/alert";
     import { testModelPreset, type ModelPresetTestResult } from "src/ts/process/request/request";
+    import ChatGPTAccount from "./ChatGPTAccount.svelte";
     import { getOfficialRegistry, getPresetUpdateStatus, syncRemoteRegistry } from "src/ts/preset/registry";
     import { buildSeenMap, computeRegistryNotice, noticeCount } from "src/ts/preset/registry/notice";
     import { TOOL_CAPABLE_ADAPTER_KINDS, VISION_CAPABLE_ADAPTER_KINDS } from "src/ts/preset/types";
@@ -195,6 +196,11 @@
         />
 
         {#if editingPreset}
+            {#if editingPreset.profileSnapshot.adapterKind === 'chatgpt'}
+                {#key editingPreset.id}
+                    <ChatGPTAccount preset={editingPreset} />
+                {/key}
+            {/if}
             {#if submenu === 0}
                 <ModelPresetBasicInfo preset={editingPreset} onAfterDelete={() => { editingId = null }} />
             {:else if submenu === 1}

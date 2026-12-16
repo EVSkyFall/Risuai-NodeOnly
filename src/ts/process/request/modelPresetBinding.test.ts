@@ -10,6 +10,7 @@ vi.mock('src/ts/storage/database.svelte', () => ({
 
 import {
     resolveChatModelBinding,
+    captureRequestBinding,
     resolveEffectiveChatModelIds,
     resolveClassicModelId,
     classicModelIdFor,
@@ -38,6 +39,21 @@ beforeEach(() => {
 })
 
 describe('resolveChatModelBinding — regime gate', () => {
+    test('ChatGPT override follows the actual bound main, auxiliary and per-module slots', () => {
+        mockDb.modelPresets.push({ id: 'plan', profileSnapshot: { adapterKind: 'chatgpt' } })
+        const chat = { useModelPreset: true, modelBinding: { ...bindingWith('plan'), sub: 'p-main' } } as any
+        const original = captureRequestBinding(chat, 'model')
+        expect(original.plan).toBe(true)
+        expect(captureRequestBinding(chat, 'memory').plan).toBe(false)
+        chat.modelBinding.sub = 'plan'
+        expect(captureRequestBinding(chat, 'memory').plan).toBe(true)
+        mockDb.nodeOnlyModelModeLock = 'legacy'
+        expect(captureRequestBinding(chat, 'model').plan).toBe(false)
+        expect(original.binding).toMatchObject({ kind: 'modelPreset', preset: { id: 'plan' } })
+        mockDb.moduleModelBindingsEnabled = true
+        mockDb.moduleModelBindings = { item: 'plan' }
+        expect(captureRequestBinding(chat, 'otherAx', 'item').plan).toBe(true)
+    })
     test("lock 'none': an undecided existing chat stays classic", () => {
         const chat = { useModelPreset: undefined, modelBinding: undefined } as any
         expect(resolveChatModelBinding(chat, 'model')).toEqual({ kind: 'classic' })
@@ -267,6 +283,13 @@ describe('resolvePresetMaxOutputTokens — output cap comes from the preset, not
 })
 
 describe('resolveChatMaxResponseTokens — the bug: stray legacy db.maxResponse must not leak into preset budgeting', () => {
+    test('ChatGPT has no wire cap, regardless of legacy output reservation', () => {
+        mockDb.maxResponse = 65535
+        mockDb.modelPresets = [{ id: 'plan', profileSnapshot: { adapterKind: 'chatgpt' } }]
+        expect(resolvePresetMaxOutputTokens(mockDb.modelPresets[0])).toBe(0)
+        expect(resolveChatMaxResponseTokens({ useModelPreset: true, modelBinding: bindingWith('plan') } as any)).toBe(0)
+    })
+
     test('classic chat uses the global db.maxResponse', () => {
         mockDb.maxResponse = 300
         const chat = { useModelPreset: false, modelBinding: undefined } as any

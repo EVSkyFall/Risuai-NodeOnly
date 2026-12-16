@@ -35,13 +35,14 @@ import {
 import { getGeneralJSONSchema, getOpenAIJSONSchema } from "../templates/jsonSchema";
 import { TOOL_CAPABLE_ADAPTER_KINDS, VISION_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "src/ts/preset/types";
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
+import { collectChatGPT, fetchChatGPTGeneration, previewChatGPT, primeChatGPTStream, streamChatGPT } from "src/ts/preset/adapter/chatgpt";
 import { pumpPresetStream } from "./presetStreamPump";
 import { shouldStageMainRequestSnapshot, stageMainRequestSnapshot } from "./requestReplay";
 import type { BeforeRequestMeta } from "./beforeRequestMeta";
 import { formatReasoningParts } from "src/ts/preset/adapter/reasoning";
-import { makeJobFetch, ModelJobBusyError, type JobClaimHandle } from "./jobFetch";
+import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError, type JobClaimHandle } from "./jobFetch";
 import { toLogSource, toRequestKind } from "./logSource";
-import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision } from "./modelPresetBinding";
+import { captureRequestBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
@@ -212,11 +213,17 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
 
 async function requestChatDataInner(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
     const db = getDatabase()
-    const fallBackModels:string[] = arg.replayExact
+    const origin = arg.realChatId
+        ? arg.currentChar?.chats?.find(chat => chat.id === arg.realChatId)
+            ?? db.characters?.find(c => c.chats?.some(chat => chat.id === arg.realChatId))?.chats.find(chat => chat.id === arg.realChatId)
+        : getCurrentChat()
+    const source = captureRequestBinding(origin, model, arg.moduleId)
+    // An old replay or a prompt preset can name a paid classic model even
+    // before the primary slot. A selected plan must never spend its API key.
+    const fallBackModels:string[] = source.plan ? [''] : arg.replayExact
         ? [arg.replayStaticModel ?? '']
-        : safeStructuredClone(db?.fallbackModels?.[model] ?? [])
+        : [...(db?.fallbackModels?.[model] ?? []), '']
     const tools = arg.replayTools ?? arg.tools ?? (await raceAbort(() => getTools(abortSignal), abortSignal))
-    if(!arg.replayExact) fallBackModels.push('')
     let da:requestDataResponse
 
     if(arg.escape){
@@ -333,7 +340,7 @@ async function requestChatDataInner(arg:requestDataArgument, model:ModelModeExte
                 ...arg,
                 staticModel: fallBackModels[fallbackIndex],
                 tools: tools,
-            }, model, abortSignal), abortSignal)
+            }, model, abortSignal, source), abortSignal)
 
             // Tool side effects must never be replayed by success-path retries.
             // Stop exits through the outer Aborted result; it never retries this turn.
@@ -530,7 +537,7 @@ export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
 }
 
 
-export async function requestChatDataMain(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
+export async function requestChatDataMain(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null, source?: ReturnType<typeof captureRequestBinding>):Promise<requestDataResponse> {
     const db = getDatabase()
     const targ:RequestDataArgumentExtended = arg
     targ.abortSignal = abortSignal
@@ -541,8 +548,7 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
     // is forced — fallbacks are classic model ids.
     let classicModel: string | undefined
     if(!arg.staticModel){
-        const currentChat = getCurrentChat()
-        const binding = resolveChatModelBinding(currentChat, model, arg.moduleId)
+        const { chat: currentChat, binding } = source ?? captureRequestBinding(getCurrentChat(), model, arg.moduleId)
         if(binding.kind === 'modelPreset'){
             return requestModelPreset(targ, applyPromptPresetParams(binding.preset, currentChat, model), abortSignal, model)
         }
@@ -688,7 +694,7 @@ function buildPresetStructuredOutput(kind: AdapterKind, schema: string | undefin
     if (!(getDatabase().jsonSchemaEnabled || schema)) {
         return undefined
     }
-    if (kind === 'openai-compatible') {
+    if (kind === 'openai-compatible' || kind === 'chatgpt') {
         return { openaiJsonSchema: getOpenAIJSONSchema(schema) }
     }
     if (kind === 'google-gemini') {
@@ -705,6 +711,7 @@ function sendModelPreset(
 ): Promise<AdapterChatResponse> {
     switch (kind) {
         case 'openai-compatible': return sendChatRequest(preset, options, credential)
+        case 'chatgpt': return collectChatGPT(streamChatGPT(preset, options))
         case 'anthropic-messages': return sendAnthropicChatRequest(preset, options, credential)
         case 'google-gemini': return sendGoogleChatRequest(preset, options, credential)
     }
@@ -718,6 +725,7 @@ function streamModelPreset(
 ): AsyncGenerator<AdapterChatStreamDelta, void, void> {
     switch (kind) {
         case 'openai-compatible': return streamChatRequest(preset, options, credential)
+        case 'chatgpt': return streamChatGPT(preset, options)
         case 'anthropic-messages': return streamAnthropicChatRequest(preset, options, credential)
         case 'google-gemini': return streamGoogleChatRequest(preset, options, credential)
     }
@@ -731,6 +739,7 @@ function previewModelPreset(
 ) {
     switch (kind) {
         case 'openai-compatible': return previewChatRequest(preset, options, credential)
+        case 'chatgpt': return previewChatGPT(preset, options)
         case 'anthropic-messages': return previewAnthropicChatRequest(preset, options, credential)
         case 'google-gemini': return previewGoogleChatRequest(preset, options, credential)
     }
@@ -911,7 +920,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
         provider: preset.profileSnapshot.providerBaseId,
         streaming: resolvePresetStreaming(preset, arg),
     })
-    const proxiedFetch = makeProxiedFetch(arg.chatId, (route) => logScope.setRoute(route))
+    const proxiedFetch = kind === 'chatgpt' ? fetchChatGPTGeneration : makeProxiedFetch(arg.chatId, (route) => logScope.setRoute(route))
 
     // Tool gating. Three guards:
     //  1) Per-preset opt-in (preset.toolUse, default OFF) — the hard regression
@@ -964,7 +973,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             maxContext: arg.generationInfo?.maxContext,
             jobKind: arg.realChatId ? 'main' : 'aux',
             onJobCreated: arg.realChatId ? arg.onJobCreated : undefined,
-            streaming: resolvePresetStreaming(preset, arg),
+            streaming: kind === 'chatgpt' || resolvePresetStreaming(preset, arg),
             timeoutMs: (getDatabase().localNetworkTimeoutSec ?? 600) * 1000,
             fallbackFetch: proxiedFetch,
         })
@@ -1135,7 +1144,8 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             safeStatus(() => startStatus(genId, { kind: statusKind, label: preset.name, chatId: arg.realChatId, phase: 'connecting', now: Date.now() }))
         }
         if(useStreaming){
-            const gen = streamModelPreset(kind, preset, options, credential)
+            const deltas = streamModelPreset(kind, preset, options, credential)
+            const gen = kind === 'chatgpt' ? await primeChatGPTStream(deltas) : deltas
             const stream = new ReadableStream<StreamResponseChunk>({
                 start(controller){
                     return pumpPresetStream(gen, controller, {
@@ -1229,7 +1239,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             modelLabel: preset.name,
             // Another generation owns the chat; a lost connection to our own
             // job remains retryable so the next attempt can reattach.
-            noRetry: err instanceof ModelJobBusyError,
+            noRetry: err instanceof ModelJobBusyError || (kind === 'chatgpt' && !(err instanceof ModelJobConnectionLostError)),
         }
     }
 }

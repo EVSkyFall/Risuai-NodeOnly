@@ -16,6 +16,7 @@
     import { getCharImage } from "../../ts/characters";
     import { chatProcessStage, sendChat } from "../../ts/process/index.svelte";
     import { getReplayableSnapshot, type MainRequestSnapshot } from '../../ts/process/request/requestReplay';
+    import type { RerollAttempt } from '../../ts/process/request/rerollRecovery';
     import { raceAbort, throwIfAborted } from "../../ts/process/abort";
     import { abortGeneration, chatGenKey, endGeneration, generationStates, registerAbort, startGeneration } from "../../ts/process/generationState";
     import { clearPendingSend, resumableSends, resumePendingSend, takeResumable } from "../../ts/process/request/pendingSends";
@@ -576,7 +577,8 @@ import { isMobile } from 'src/ts/platform'
             if(!msg) return
         }
         DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message = cha
-        const generated = await sendChatMain(false, replayRequest)
+        const attempt: RerollAttempt = { tail: originalMessages.slice(cha.length) }
+        const generated = await sendChatMain(false, replayRequest, undefined, attempt)
 
         const target = DBState.db.characters.find((c) => c.chaId === charId)?.chats.find((c) => c.id === chatId)
         // Gone, or reloaded as an unloaded placeholder: nothing safe to write.
@@ -593,7 +595,10 @@ import { isMobile } from 'src/ts/platform'
 
         // If generation failed, restore original messages
         if (!generated) {
+            // The job can still return after the foreground connection is lost.
+            if (target.pendingReroll && attempt.job && !attempt.job.terminal) return
             target.message = originalMessages
+            delete target.pendingReroll
             return
         }
 
@@ -608,7 +613,7 @@ import { isMobile } from 'src/ts/platform'
 
         // Restore trailing comments after the new message
         if (trailingComments.length > 0) {
-            currentMsgs.push(...trailingComments)
+            currentMsgs.push(...trailingComments.filter(comment => !currentMsgs.some(m => m.chatId === comment.chatId)))
             target.message = currentMsgs
         }
 
@@ -676,7 +681,7 @@ import { isMobile } from 'src/ts/platform'
     // switch because currentChatGenKey reads the selected char/chatPage.
     let currentChatGenerating = $derived($generationStates.has(currentChatGenKey()))
 
-    async function sendChatMain(continued:boolean = false, replayRequest?:MainRequestSnapshot, controller?: AbortController) {
+    async function sendChatMain(continued:boolean = false, replayRequest?:MainRequestSnapshot, controller?: AbortController, rerollAttempt?: RerollAttempt) {
 
         messageInput = ''
         const chatId = currentChatId()
@@ -696,6 +701,7 @@ import { isMobile } from 'src/ts/platform'
             const sendPromise = sendChat(-1, {
                 signal:abortController.signal,
                 continue:continued,
+                rerollAttempt,
                 ...(replayRequest ? { replayRequest } : {})
             })
             generationId = $generationStates.get(genKey)?.generationId
@@ -704,6 +710,7 @@ import { isMobile } from 'src/ts/platform'
             console.error(error)
             alertError(error)
         }
+        if (rerollAttempt && abortController.signal.aborted) rerollAttempt.job = undefined
         // Owner-scoped: after cancellation this send may
         // conclude long after a newer send took the chat; leave that one alone.
         if(!endGeneration(genKey, { controller: abortController })){

@@ -39,7 +39,8 @@ import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetLis
 import { getSendTarget, saveSendTargetIfHidden } from "./sendTarget";
 import { pluginV2 } from "../plugins/plugins.svelte";
 import { abortGeneration, registerAbort, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, setGenerationStage, startGeneration } from "./generationState";
-import { createMainJobCompletion, prepareMainJobContinuation } from './request/mainJobCompletion';
+import { createMainJobCompletion, prepareMainJobContinuation, saveMainJobInput } from './request/mainJobCompletion';
+import { stageReroll, type RerollAttempt } from './request/rerollRecovery';
 import type { JobClaimHandle } from './request/jobFetch';
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
 import { writeContinuedMessage } from "./continueMessage";
@@ -145,6 +146,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     previewPrompt?:boolean
     copilotTurnId?:string
     replayRequest?:MainRequestSnapshot
+    rerollAttempt?: RerollAttempt
     responseStartedAt?:number
 } = {}):Promise<boolean> {
 
@@ -1653,6 +1655,16 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         },
     }
     const completeMainJob = createMainJobCompletion(mainJobContext)
+    if (arg.rerollAttempt && !arg.previewPrompt && realChatId && DBState.db.nodeOnlyServerSideRequests
+        && mainBinding.kind === 'modelPreset' && mainBinding.preset.profileSnapshot.adapterKind === 'chatgpt') {
+        const target = mainJobContext.locate()
+        if (target) stageReroll(target.chat, generationId, arg.rerollAttempt.tail)
+    }
+    if (!arg.continue && !arg.previewPrompt && realChatId && DBState.db.nodeOnlyServerSideRequests
+        && mainBinding.kind === 'modelPreset' && mainBinding.preset.profileSnapshot.adapterKind === 'chatgpt') {
+        // A refresh before the first delta otherwise recovers the answer alone.
+        await raceAbort(() => saveMainJobInput(mainJobContext), abortSignal)
+    }
     if (arg.continue && !arg.previewPrompt && realChatId && DBState.db.nodeOnlyServerSideRequests === true) {
         try {
             await raceAbort(() => (prepareMainJobContinuation(mainJobContext)), abortSignal)
@@ -1671,7 +1683,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         continue: arg.continue,
         chatId: generationId,
         realChatId: realChatId,
-        onJobCreated: (handle) => mainJobHandles.push(handle),
+        onJobCreated: (handle) => {
+            mainJobHandles.push(handle)
+            if (arg.rerollAttempt) arg.rerollAttempt.job = handle
+        },
         imageResponse: DBState.db.outputImageModal,
         previewBody: arg.previewPrompt,
         escape: nowChatroom.type === 'character' && nowChatroom.escapeOutput,
@@ -1720,8 +1735,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         return false
     }
     if(req.type === 'fail'){
-        throwError(req.result)
+        if (arg.rerollAttempt && mainBinding.kind === 'modelPreset' && mainBinding.preset.profileSnapshot.adapterKind === 'chatgpt') {
+            alertError(req.result)
+        } else throwError(req.result)
         if (realChatId && mainJobHandles.length === 0) clearPendingSend(realChatId, generationId)
+        else if (mainJobHandles.length && mainBinding.kind === 'modelPreset' && mainBinding.preset.profileSnapshot.adapterKind === 'chatgpt') {
+            await raceAbort(() => completeMainJob(true), abortSignal)
+        }
         return false
     }
     else if(req.type === 'streaming'){
@@ -2022,9 +2042,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
     if(needsAutoContinue){
-        if (realChatId && !await raceAbort(() => (completeMainJob()), abortSignal) && mainJobHandles.length > 0) return false
+        if (realChatId && !await raceAbort(() => completeMainJob(false, true), abortSignal) && mainJobHandles.length > 0) return false
         endGeneration(genKey, { keepPendingAbort: true, generationId })
         return await raceAbort(() => (sendChat(chatProcessIndex, {
+            rerollAttempt: arg.rerollAttempt,
             responseStartedAt,
             chatAdditonalTokens: arg.chatAdditonalTokens,
             continue: true,
@@ -2072,9 +2093,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo = generationInfo
         }
         
-        if (realChatId && !await raceAbort(() => (completeMainJob()), abortSignal) && mainJobHandles.length > 0) return false
+        if (realChatId && !await raceAbort(() => completeMainJob(false, true), abortSignal) && mainJobHandles.length > 0) return false
         endGeneration(genKey, { keepPendingAbort: true, generationId })
         return await raceAbort(() => (sendChat(chatProcessIndex, {
+            rerollAttempt: arg.rerollAttempt,
             signal: abortSignal,
             copilotTurnId: turnId,
             responseStartedAt,

@@ -46,6 +46,14 @@ function findPreset(id: string | undefined, presets: ModelPreset[]): ModelPreset
     return presets.find((p) => p.id === id)
 }
 
+// A long-running request hook can outlive a switch to a different chat.
+// Use the same originating binding for billing, fallback order and dispatch.
+export function captureRequestBinding(chat: Chat | undefined, mode: ModelModeExtended, moduleId?: string) {
+    const binding = resolveChatModelBinding(chat, mode, moduleId)
+    const plan = binding.kind === 'modelPreset' && binding.preset.profileSnapshot?.adapterKind === 'chatgpt'
+    return { chat, binding, plan }
+}
+
 export function resolveChatModelBinding(
     chat: Chat | null | undefined,
     mode: ModelModeExtended,
@@ -218,6 +226,9 @@ export function presetSupportsVision(preset: ModelPreset): boolean {
 const OUTPUT_TOKEN_KEYS = ['max_tokens', 'maxOutputTokens', 'max_output_tokens', 'max_completion_tokens']
 
 export function resolvePresetMaxOutputTokens(preset: ModelPreset): number | undefined {
+    // Plan inference has no output-cap field. A legacy preset's maxResponse
+    // must not consume the ChatGPT input budget or skew memory accounting.
+    if (preset.profileSnapshot?.adapterKind === 'chatgpt') return 0
     const schema = preset.profileSnapshot?.schema ?? []
     const userValues = preset.userValues ?? {}
 

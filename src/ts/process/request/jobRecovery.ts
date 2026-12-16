@@ -12,6 +12,8 @@ import { clearStatus, endStatus, startStatus } from 'src/ts/status/requestStatus
 import { authHeader } from './jobFetch'
 import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
 import { parseSseStream } from 'src/ts/preset/adapter/sse'
+import { chatGPTErrorMessage, collectChatGPT, readChatGPTStream } from 'src/ts/preset/adapter/chatgpt'
+import { finishReroll } from './rerollRecovery'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
 import { parseAnthropicMessage, parseAnthropicStreamDelta } from 'src/ts/preset/adapter/anthropicMessages'
 import { parseGeminiResponse, parseGeminiStreamDelta } from 'src/ts/preset/adapter/googleGemini'
@@ -135,6 +137,10 @@ export async function decodeStreamingJournalDetailed(
     kind: string | null | undefined,
     body: ReadableStream<Uint8Array>,
 ): Promise<DecodedJournal> {
+    if (kind === 'chatgpt') {
+        const { text, usage } = await collectChatGPT(readChatGPTStream(body))
+        return { text, usage }
+    }
     let fullText = ''
     let reasoningText = ''
     let usage: AdapterUsage | undefined
@@ -428,8 +434,8 @@ function insertRecoveredMessage(loc: LocatedChat, job: ModelJobRecord, text: str
 //
 // Returns whether the chat was mutated (false on the toast-only branch, which
 // needs no save).
-function insertJobError(loc: LocatedChat, job: ModelJobRecord, error: string): boolean {
-    if (!getDatabase()?.inlayErrorResponse) {
+function insertJobError(loc: LocatedChat, job: ModelJobRecord, error: string, reroll = false): boolean {
+    if (reroll || !getDatabase()?.inlayErrorResponse) {
         const charName = (loc.char as { name?: string }).name || loc.chat.name || 'chat'
         notifyError(language.errors.backgroundGenerationFailed
             .replace('{char}', charName).replace('{error}', error), { source: 'model-job' })
@@ -502,6 +508,9 @@ async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: str
         try {
             bodyText = await res.text()
         } catch { /* status alone is enough */ }
+        if (job.adapterKind === 'chatgpt') {
+            return { ok: false, error: chatGPTErrorMessage(upstreamStatus, bodyText) }
+        }
         return { ok: false, error: extractErrorMessage(bodyText) ?? `HTTP ${upstreamStatus ?? 'error'}` }
     }
     try {
@@ -586,7 +595,8 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void | 'r
         // With the live message already in the chat the user saw this failure as
         // it happened; an error block on top would only duplicate it.
         diag(`recover ${job.id.slice(0, 8)}: failed job, existingIdx=${existingIdx}`)
-        const mutated = existingIdx === -1 && insertJobError(loc, job, job.error ?? 'Model request failed')
+        const restored = finishReroll(loc.chat, job.generationId, false)
+        const mutated = ((restored || existingIdx === -1) && insertJobError(loc, job, job.error ?? 'Model request failed', restored)) || restored
         if (needsSave(mutated, existingIdx)) {
             const persistence = await persistRecoveredChat(loc, job)
             if (persistence !== 'saved') {
@@ -639,8 +649,10 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void | 'r
         }
     } else {
         diag(`recover ${job.id.slice(0, 8)}: journal decode failed, existingIdx=${existingIdx}`, result.error)
-        if (existingIdx === -1) mutated = insertJobError(loc, job, result.error)
+        const reroll = !!job.generationId && loc.chat.pendingReroll?.generationId === job.generationId
+        if (reroll || existingIdx === -1) mutated = insertJobError(loc, job, result.error, reroll)
     }
+    if (finishReroll(loc.chat, job.generationId, result.ok)) mutated = true
     if (needsSave(mutated, existingIdx)) {
         const persistence = await persistRecoveredChat(loc, job)
         if (persistence === 'saved') {
@@ -662,6 +674,15 @@ export async function recoverTerminalJob(job: ModelJobRecord): Promise<void | 'r
 // every return (see initModelJobRecovery), so without this a job would collect
 // one poll loop per trigger — each racing to end the same guard.
 const attachedJobs = new Set<string>()
+
+async function restoreAbortedReroll(job: ModelJobRecord) {
+    if (job.adapterKind !== 'chatgpt') return
+    const loc = await locateChat(job.chatId)
+    if (loc && finishReroll(loc.chat, job.generationId, false)) {
+        bumpReload(loc)
+        await persistRecoveredChat(loc, job)
+    }
+}
 
 // Reattach a job that is still running server-side: hold the per-chat send
 // guard (client-side complement to the server's 409), publish a 'background'
@@ -728,6 +749,7 @@ async function pollRunningJob(
         void (async () => {
             await fetch(`/api/model-jobs/${job.id}`, { method: 'DELETE', headers: await authHeader() })
         })().catch(() => {})
+        void restoreAbortedReroll(job).catch(error => console.warn('[ModelJobRecovery] reroll', error))
         finish('aborted')
     }, { once: true })
     while (Date.now() < deadline) {
@@ -742,6 +764,7 @@ async function pollRunningJob(
         }
         if (res.status === 404) {
             // Job deleted out from under us (aborted/cleaned elsewhere).
+            await restoreAbortedReroll(job)
             finish('aborted')
             return
         }
@@ -754,7 +777,9 @@ async function pollRunningJob(
         }
         if (current.status === 'running') continue
         diag(`poll ${job.id.slice(0, 8)}: terminal status=${current.status}`)
-        if (current.status !== 'aborted') {
+        if (current.status === 'aborted') {
+            await restoreAbortedReroll(job)
+        } else {
             try {
                 await recoverTerminalJob({ ...job, ...current })
             } catch (err) {
@@ -822,6 +847,15 @@ export async function evaluatePendingSend(
     if (get(generationStates).get(chatGenKey(record.chatId))?.kind === 'live') return null
     if (!loc) {
         clearPendingSend(record.chatId, record.generationId) // chat deleted — nothing to resume
+        return null
+    }
+    if (record.generationId && loc.chat.pendingReroll?.generationId === record.generationId && !jobChatIds.has(record.chatId)) {
+        const completed = findRecoveryMessage(loc.chat, record.generationId)?.generationInfo?.completed === true
+        finishReroll(loc.chat, record.generationId, completed)
+        bumpReload(loc)
+        const index = loc.char.chats.findIndex(c => c.id === record.chatId)
+        await saveChatToServerStrict(loc.char.chaId, index, record.chatId, loc.chat)
+        await clearPendingSend(record.chatId, record.generationId)
         return null
     }
     if (record.generationId) {

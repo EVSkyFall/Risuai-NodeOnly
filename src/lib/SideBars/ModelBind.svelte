@@ -166,6 +166,12 @@
     {#if shown}
         <!-- Binding slots: each holds a model preset or a legacy model. -->
         <ModelPresetList allowLegacy warnIfEmpty value={shown.main} onChange={(v) => setSlot('main', v)} />
+        {#if DBState.db.modelPresets?.some(p => p.id === shown.main && p.profileSnapshot?.adapterKind === 'chatgpt')}
+            <div class="flex flex-wrap justify-between gap-1 text-xs text-textcolor2 px-1">
+                <span>{language.chatGPTPlan.account}</span>
+                <a class="underline" href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">{language.chatGPTPlan.manage}</a>
+            </div>
+        {/if}
         {#if shown.main === LEGACY_SLOT}
             {@render globalLegacyModel('main')}
         {/if}

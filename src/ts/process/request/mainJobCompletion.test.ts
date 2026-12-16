@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { Chat } from 'src/ts/storage/database.svelte'
 import { makeJobFetch, type JobClaimHandle } from './jobFetch'
-import { createMainJobCompletion, prepareMainJobContinuation } from './mainJobCompletion'
+import { createMainJobCompletion, prepareMainJobContinuation, saveMainJobInput } from './mainJobCompletion'
 import { streamChatRequest } from 'src/ts/preset/adapter/openaiCompatible'
+import { stageReroll, finishReroll } from './rerollRecovery'
 import type { ModelPreset } from 'src/ts/preset/types'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -80,6 +81,52 @@ async function fixture() {
 
 beforeEach(() => { mocks.save.mockReset() })
 afterEach(() => vi.unstubAllGlobals())
+
+test('a reroll leaves comments out of auto-continue and restores them exactly once after the final turn', async () => {
+    const { chat, complete } = await fixture()
+    const tail = [{ role: 'char' as const, chatId: 'old', data: 'before' },
+        { role: 'char' as const, chatId: 'note', data: 'note', isComment: true }]
+    stageReroll(chat, 'gen', tail)
+    expect(await complete(false, true)).toBe(true)
+    expect(chat.message).toHaveLength(1)
+    expect(chat.pendingReroll.generationId).toBe('gen')
+    stageReroll(chat, 'continued', tail)
+    chat.message[0].generationInfo.generationId = 'continued'
+    expect(finishReroll(chat, 'gen', true)).toBe(false)
+    expect(finishReroll(chat, 'continued', true)).toBe(true)
+    expect(finishReroll(chat, 'continued', true)).toBe(false)
+    expect(chat.message[0].swipes).toEqual(['before', 'edited final'])
+    expect(chat.message.at(-1)).toEqual(tail[1])
+})
+
+test('disconnection before a continuation starts streaming preserves the recovery prefix', async () => {
+    const { chat, handles, complete } = await fixture()
+    handles[0].terminal = false
+    const info = chat.message[0].generationInfo
+    info.completed = false
+    info.continuePrefix = 'saved'
+    expect(await complete(true)).toBe(false)
+    expect(info).toMatchObject({ generationId: 'gen', completed: false, continuePrefix: 'saved' })
+})
+
+test.each([true, false])('an already displayed error closes only a terminal journal (terminal=%s)', async terminal => {
+    const { state, chat, handles, complete } = await fixture()
+    chat.message = [{ role: 'user', data: 'pending' }]
+    handles[0].terminal = terminal
+    expect(await complete(true)).toBe(terminal)
+    expect(state.claimCalls).toBe(terminal ? 1 : 0)
+    expect(state.pending).toBe(!terminal)
+    if (terminal) expect(state.disk?.message).toEqual(chat.message)
+})
+
+test('a pending user turn is durable before the job can outlive the tab', async () => {
+    const { state, chat } = await fixture()
+    chat.message.push({ role: 'user', data: 'before the refresh' })
+    await saveMainJobInput({ generationId: 'gen', chatId: 'chat', handles: [],
+        locate: () => ({ chaId: 'char', chatIndex: 2, chat }) })
+    expect(state.disk.message.at(-1)).toMatchObject({ role: 'user', data: 'before the refresh' })
+    expect(state.claimCalls).toBe(0)
+})
 
 test('EOF and a paused final save leave the journal discoverable across a crash; ACK precedes one idempotent claim', async () => {
     const { state, chat, handles, complete, discover } = await fixture()

@@ -1,6 +1,7 @@
 import type { GeminiPromptCachingConfig } from './cache/geminiContextCache'
 
 export type AdapterKind =
+    | 'chatgpt'
     | 'openai-compatible'
     | 'anthropic-messages'
     | 'google-gemini'
@@ -21,6 +22,7 @@ export const TOOL_CAPABLE_ADAPTER_KINDS: readonly AdapterKind[] = [
 // declares the 'vision' capability matches the classic path's always-send
 // behavior. The capability gate keeps images off models that would reject them.
 export const VISION_CAPABLE_ADAPTER_KINDS: readonly AdapterKind[] = [
+    'chatgpt',
     'openai-compatible',
     'anthropic-messages',
     'google-gemini',

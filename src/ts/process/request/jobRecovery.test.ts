@@ -79,6 +79,15 @@ function sseStream(...chunks: string[]): ReadableStream<Uint8Array> {
     })
 }
 
+test('ChatGPT recovers a single completed reply and usage from the Responses journal', async () => {
+    const { recovery } = await loadModules()
+    const result = await recovery.decodeStreamingJournalDetailed('chatgpt', sseStream(
+        'data: {"type":"response.output_text.delta","delta":"reply"}\n\n',
+        'data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"text":"reply"}]}],"usage":{"output_tokens":3}}}\n\n',
+    ))
+    expect(result).toMatchObject({ text: 'reply', usage: { completionTokens: 3 } })
+})
+
 const OPENAI_SSE =
     'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'
     + 'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n'
@@ -243,6 +252,30 @@ describe('journal decoding', () => {
 // --- terminal job slot-in ---------------------------------------------------
 
 describe('recoverTerminalJob', () => {
+    test.each(['success', 'failure', 'interrupted', 'quota'])('a ChatGPT reroll preserves previous swipes and comments on %s', async status => {
+        const { recovery } = await loadModules()
+        const old = { role: 'char', chatId: 'old', data: 'second', swipes: ['first', 'second'], swipeId: 1 }
+        const note = { role: 'char', isComment: true, chatId: 'note', data: 'comment' }
+        const chat = makeChat({
+            message: [{ role: 'user', chatId: 'input', data: 'question' }],
+            pendingReroll: { generationId: 'gen-1', tail: [old, note], after: 'input' },
+        })
+        mocks.db.characters = [makeChar(chat)]
+        mocks.db.inlayErrorResponse = status === 'quota'
+        setupServer({ journals: { 'job-1': status === 'quota' ? '{"detail":"plan quota"}' : 'data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"text":"third"}]}]}}\n\n' } })
+        if (status === 'interrupted') {
+            await recovery.evaluatePendingSend({ chatId: chat.id, generationId: 'gen-1', createdAt: 0 }, new Set())
+        } else {
+            await recovery.recoverTerminalJob(makeJob({ adapterKind: 'chatgpt', status: status === 'failure' ? 'failed' : 'done', upstreamStatus: status === 'quota' ? 429 : 200 }) as any)
+            if (status === 'quota') expect(mocks.notifyError).toHaveBeenCalledWith(expect.stringMatching(/429.*plan quota/), expect.anything())
+        }
+        expect(chat.message).toHaveLength(3)
+        expect(chat.message[1]).toMatchObject(status === 'success' ? { data: 'third', swipes: ['first', 'second', 'third'], swipeId: 2 } : old)
+        expect(chat.message[2]).toEqual(note)
+        expect(chat).not.toHaveProperty('pendingReroll')
+        expect(mocks.saveChatToServerStrict).toHaveBeenCalled()
+    })
+
     test('done job slots exactly one char message with generationInfo, then claims', async () => {
         const { recovery } = await loadModules()
         const chat = makeChat()
