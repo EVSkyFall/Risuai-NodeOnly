@@ -2,6 +2,7 @@ const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { randomUUID } = require('node:crypto');
 const { createChatGPTAuth } = require('./chatgpt-auth.cjs');
+const { generatePlanResponse } = require('./chatgpt-plan.cjs');
 
 function createChatGPT(options) {
     const auth = createChatGPTAuth(options);
@@ -46,6 +47,9 @@ function createChatGPT(options) {
             });
         }
         route('accounts', (_req, res) => res.json(auth.accounts()));
+        route('plugin-response', async (req, res, signal) => {
+            res.json(await generatePlanResponse(auth, req.body, signal));
+        });
         // End the first response before waiting for authorization. Some proxies
         // buffer small streams, which would leave the browser waiting for its own callback.
         route('login', async (req, res, signal) => {

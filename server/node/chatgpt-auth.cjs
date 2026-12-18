@@ -36,7 +36,7 @@ function store(file, data) {
     }
 }
 
-function createChatGPTAuth({ directory, fetchImpl = fetch }) {
+function createChatGPTAuth({ directory, fetchImpl = fetch, agentName = 'PocketRisu' }) {
     const file = path.join(directory, 'accounts.json');
     const refreshing = new Map();
     const pending = new Map();
@@ -130,7 +130,7 @@ function createChatGPTAuth({ directory, fetchImpl = fetch }) {
             resource: RESOURCE, state, nonce, code_challenge_method: 'S256',
             code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
         });
-        if (!prior) params.set('agent_name_hint', 'PocketRisu');
+        if (!prior) params.set('agent_name_hint', agentName);
         else {
             if (prior.email) params.set('login_hint', prior.email);
             if (prior.session && !enabled(prior)) params.set('prompt', 'consent');
@@ -142,7 +142,7 @@ function createChatGPTAuth({ directory, fetchImpl = fetch }) {
                 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store',
                 'Referrer-Policy': 'no-referrer', 'Connection': 'close',
             });
-            res.end(valid ? 'ChatGPT · PocketRisu로 돌아가 연결 결과를 확인해 주세요. Return to PocketRisu.' : 'Invalid callback.');
+            res.end(valid ? 'ChatGPT · ' + agentName + '로 돌아가 연결 결과를 확인해 주세요. Return to ' + agentName + '.' : 'Invalid callback.');
         });
         let redirect;
         try {
@@ -229,14 +229,14 @@ function createChatGPTAuth({ directory, fetchImpl = fetch }) {
         return promise;
     }
 
-    async function authorized(id, endpoint, init) {
+    async function authorized(id, endpoint, init, { retry = true } = {}) {
         let account = lookup(id);
         if (!account?.session) throw failure(401, 'Sign in with ChatGPT in the model preset.');
         const send = async current => {
             if (!current || !enabled(current)) throw failure(403, 'Enable ChatGPT plan usage in the model preset.');
             return request(fetchImpl, RESOURCE + endpoint, {
                 ...init, headers: { ...init.headers, Authorization: 'Bearer ' + current.session.access },
-            });
+            }, retry);
         };
         if (account.session.refresh && account.session.expires <= Date.now() + 30000 &&
             !(account.session.earliest > Date.now())) account = await renew(account);

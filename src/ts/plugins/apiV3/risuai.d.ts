@@ -2889,6 +2889,21 @@ interface RisuaiPluginAPI {
 
     // ========== Model Requesters ==========
 
+    /** NodeOnly. Opens the host account picker or runs the selected ChatGPT plan. No OAuth tokens cross this API. */
+    chatGPTPlan(options: {
+        action: 'capabilities' | 'choose' | 'models' | 'generate' | 'disconnect' | 'usage';
+        account?: string;
+        model?: string;
+        messages?: {role:string, content:unknown}[];
+        effort?: string;
+    }): Promise<{
+        supported?: boolean; provider?: string; ok?: boolean; cancelled?: boolean;
+        account?: string; model?: string; models?: {slug: string, name: string}[];
+        text?: string; usage?: Record<string,unknown>; status?: number; code?: string;
+        message?: string; requestId?: string; partial?: string; uncertain?: boolean;
+        retryAfter?: string; safeRetry?: boolean; incomplete?: boolean; param?: string;
+    }>;
+
     /**
      * Runs a request through a specified LLM model with given messages and options.
      * @param options - Options for the LLM request

@@ -9,7 +9,10 @@
     type Account = { id: string, email?: string, connected: boolean, sharing: boolean }
     type Model = { slug: string, name: string }
 
-    let { preset }: { preset: ModelPreset } = $props()
+    let { preset, onAccount }: {
+        preset: Pick<ModelPreset,'userValues'>
+        onAccount?: (id: string) => void
+    } = $props()
     const t = $derived(language.chatGPTPlan)
     let accounts = $state<Account[]>([])
     let models = $state<Model[]>([])
@@ -24,6 +27,7 @@
     let ready = $state(false)
     let modelRequest: AbortController
     const page = new AbortController()
+    $effect(() => { onAccount?.(current?.sharing ? current.id : '') })
 
     onMount(() => {
         void loadAccounts()
@@ -72,6 +76,7 @@
         error = ''
         models = []
         modelRequest?.abort()
+        if (onAccount && selected !== id) preset.userValues.modelId = ''
         preset.userValues.chatGPTConnection = id
         if (accounts.find(a => a.id === id)?.sharing) void loadModels(id)
     }
@@ -94,7 +99,7 @@
             accounts = [...accounts.filter(a => a.id !== account.id), account]
             ready = true
             choose(account.id)
-            if (result.welcome) alertNormal(t.welcome)
+            if (result.welcome && !onAccount) alertNormal(t.welcome)
         } catch (err) {
             if (attempt) void post('cancel', { attempt }, new AbortController().signal).catch(report)
             if (!controller.signal.aborted) report(err)

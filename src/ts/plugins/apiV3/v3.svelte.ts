@@ -3,6 +3,7 @@ import { allowedDbKeys, pluginReadOnlyDbKeys, customProviderStore, getV2PluginAP
 import { SandboxHost } from "./factory";
 import { getCurrentChat, getCurrentContextLite, getDatabase, normalizeChat } from "src/ts/storage/database.svelte";
 import { resolveClassicModelId } from "src/ts/process/request/modelPresetBinding";
+import { makeChatGPTPlanApi } from "./chatGPTPlan";
 import { fetchChatForPlugin, savePluginChat } from "src/ts/storage/chatStorage";
 import { SafeLocalPluginStorage, tagWhitelist } from "../pluginSafeClass";
 import { recordOwner, removeOwner, clearOwners } from "../pluginStorageMeta";
@@ -834,6 +835,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
     const comfyApi = createDefaultComfySandboxApi();
     const getPermission = (permissionDesc: PluginPermissionDesc, reconfirm: boolean|'periodically' = false) =>
         getPluginPermission(plugin.name, permissionDesc, reconfirm)
+    const chatGPTPlan = makeChatGPTPlanApi(plugin, () => getPermission('provider', 'periodically'),
+        cleanup => addPluginUnloadCallback(plugin.name, cleanup));
     // Database writes need the dbWrite permission (upstream 43e5576df). A write
     // that had to wait for the dialog is applied after Allow unless a chat it
     // would replace changed meanwhile; then that one call rejects so the plugin
@@ -1760,6 +1763,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin,illustration
                 ...(illustrationBridge?.aliases ?? {})
             }
         },
+        chatGPTPlan,
         runLLMModel: illustrationBridge?.runLLMModel ?? (async (options: {
             mode: ModelModeExtended
             messages: OpenAIChat[]
