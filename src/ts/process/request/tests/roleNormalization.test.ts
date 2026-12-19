@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 // requestOpenAI transform through the previewBody envelope so we observe the actual wire roles.
 const harness = vi.hoisted(() => ({
     db: {} as any,
+    chat: undefined as any,
     models: new Map<string, any>(),
     providers: new Map<string, (...args: any[]) => Promise<any>>(),
     provider: vi.fn(),
@@ -76,7 +77,7 @@ const harness = vi.hoisted(() => ({
 vi.mock('src/ts/storage/database.svelte', () => ({
     getDatabase: () => harness.db,
     getCurrentCharacter: () => undefined,
-    getCurrentChat: () => undefined,
+    getCurrentChat: () => harness.chat,
 }))
 
 vi.mock('src/ts/model/modellist', () => ({
@@ -113,7 +114,8 @@ vi.mock('src/ts/process/templates/chatTemplate', () => ({
     applyChatTemplate: () => 'captured prompt',
 }))
 
-import { requestChatDataMain } from '../request'
+import { LLMFlags } from 'src/ts/model/modellist'
+import { reformater, requestChatDataMain } from '../request'
 import { normalizeDeveloperRole, resolveOpenAIRequestUrl, isOfficialOpenAIEndpoint } from '../openAI/requests'
 
 const DEV = harness.flags.DeveloperRole
@@ -178,6 +180,7 @@ async function previewBody(staticModel: string, extras: Record<string, unknown> 
 }
 
 beforeEach(() => {
+    harness.chat = undefined
     harness.db = {
         aiModel: 'official-dev',
         subModel: 'official-dev',
@@ -636,5 +639,227 @@ describe('beforeRequest meta hand-off', () => {
         expect(hook).toHaveBeenCalledOnce()
         expect(hook.mock.calls[0][0]).toEqual([{ role: 'user', content: 'original' }])
         expect(hook.mock.calls[0][2]).toBeUndefined()
+    })
+})
+
+describe('reformater non-leading system serialization', () => {
+    test('leaves non-leading system content unprefixed when systemContentReplacement is empty', () => {
+        harness.db.systemContentReplacement = ''
+        harness.db.systemRoleReplacement = 'user'
+        const out = reformater([
+            { role: 'system', content: 'Lead 1' },
+            { role: 'system', content: 'Lead 2', cachePoint: true },
+            { role: 'user', content: 'Hello' },
+            { role: 'assistant', content: 'Hi' },
+            { role: 'system', content: '## Past Summary' },
+            { role: 'user', content: 'Continue' },
+        ], [LLMFlags.hasFirstSystemPrompt])
+
+        expect(out).toEqual([
+            { role: 'system', content: 'Lead 1\n\nLead 2', cachePoint: true },
+            { role: 'user', content: 'Hello' },
+            { role: 'assistant', content: 'Hi' },
+            { role: 'user', content: '## Past Summary' },
+            { role: 'user', content: 'Continue' },
+        ])
+    })
+
+    test('merges unprefixed non-leading system into adjacent user when requiresAlternateRole is set', () => {
+        harness.db.systemContentReplacement = ''
+        harness.db.systemRoleReplacement = 'user'
+        const out = reformater([
+            { role: 'system', content: 'Lead' },
+            { role: 'user', content: 'Hello' },
+            { role: 'assistant', content: 'Hi' },
+            { role: 'system', content: 'Past Summary' },
+            { role: 'system', content: 'Author Note' },
+            { role: 'user', content: 'Tail' },
+        ], [LLMFlags.hasFirstSystemPrompt, LLMFlags.requiresAlternateRole])
+
+        expect(out).toEqual([
+            { role: 'system', content: 'Lead' },
+            { role: 'user', content: 'Hello' },
+            { role: 'assistant', content: 'Hi' },
+            { role: 'user', content: 'Past Summary\nAuthor Note\nTail' },
+        ])
+    })
+
+    test('applies explicit systemContentReplacement template when configured', () => {
+        harness.db.systemContentReplacement = '[NOTE] {{slot}}'
+        harness.db.systemRoleReplacement = 'user'
+        const out = reformater([
+            { role: 'system', content: 'Lead' },
+            { role: 'user', content: 'Hello' },
+            { role: 'system', content: 'Mid card $& price' },
+        ], [LLMFlags.hasFirstSystemPrompt])
+
+        expect(out).toEqual([
+            { role: 'system', content: 'Lead' },
+            { role: 'user', content: 'Hello' },
+            { role: 'user', content: '[NOTE] Mid card $& price' },
+        ])
+    })
+
+    test('classic Anthropic path keeps non-leading system messages in place without "System: " prefix when hasFullSystemPrompt is enabled', async () => {
+        harness.db.claudeAPIKey = 'sk-ant-test'
+        harness.db.thinkingType = 'off'
+        harness.models.set('claude-full', model('claude-full', harness.formats.Anthropic, {
+            flags: [FULL],
+            provider: harness.providersEnum.Anthropic,
+        }))
+        const body = await previewBody('claude-full', {
+            formated: [
+                { role: 'system', content: 'Lead 1' },
+                { role: 'system', content: 'Lead 2' },
+                { role: 'user', content: 'Hello' },
+                { role: 'assistant', content: 'Hi' },
+                { role: 'system', content: 'Past Summary' },
+                { role: 'user', content: 'Tail' },
+            ],
+        })
+        expect(body.system).toBe('Lead 1\n\nLead 2')
+        expect(body.messages).toEqual([
+            { role: 'user', content: [{ type: 'text', text: 'Hello' }] },
+            { role: 'assistant', content: [{ type: 'text', text: 'Hi' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Past Summary\n\nTail' }] },
+        ])
+    })
+
+    test('mustStartWithUserInput preserves leading consecutive system messages when hasFullSystemPrompt is active', () => {
+        const alreadyUser = reformater([
+            { role: 'system', content: 'Lead 1' },
+            { role: 'system', content: 'Lead 2' },
+            { role: 'user', content: 'Hello' },
+        ], [LLMFlags.hasFullSystemPrompt, LLMFlags.mustStartWithUserInput])
+        expect(alreadyUser).toEqual([
+            { role: 'system', content: 'Lead 1' },
+            { role: 'system', content: 'Lead 2' },
+            { role: 'user', content: 'Hello' },
+        ])
+
+        const startsAssistant = reformater([
+            { role: 'system', content: 'Lead 1' },
+            { role: 'assistant', content: 'Greeting' },
+        ], [LLMFlags.hasFullSystemPrompt, LLMFlags.mustStartWithUserInput])
+        expect(startsAssistant).toEqual([
+            { role: 'system', content: 'Lead 1' },
+            { role: 'user', content: ' ' },
+            { role: 'assistant', content: 'Greeting' },
+        ])
+    })
+
+    test('requestModelPreset with startWithUserInput + alternateRole keeps leading systemInstruction/system and preserves cache_control', async () => {
+        harness.db.modelPresets = [
+            {
+                id: 'preset-ant',
+                name: 'Anthropic Preset',
+                startWithUserInput: true,
+                alternateRole: true,
+                userValues: { apiKey: 'sk-ant', modelId: 'claude-demo' },
+                createdAt: 0,
+                updatedAt: 0,
+                profileSnapshot: {
+                    profileId: 'demo:anthropic',
+                    profileVersion: 1,
+                    providerBaseId: 'anthropic',
+                    providerBaseVersion: 1,
+                    adapterKind: 'anthropic-messages',
+                    auth: { kind: 'x-api-key', fields: ['apiKey'] },
+                    endpoint: { kind: 'static', url: 'https://demo.test/v1/messages' },
+                    modelId: 'claude-demo',
+                    schema: [
+                        { key: 'apiKey', type: 'string', label: 'API Key', secret: true, mapsTo: { target: 'auth', path: 'apiKey' } },
+                        { key: 'modelId', type: 'string', label: 'Model', default: 'claude-demo', mapsTo: { target: 'body', path: 'model' } },
+                    ],
+                    uiSchema: { groups: [], fields: [] },
+                    defaults: { max_tokens: 1024 },
+                    headerTemplate: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' },
+                    capabilities: ['streaming'],
+                },
+            },
+            {
+                id: 'preset-gem',
+                name: 'Gemini Preset',
+                startWithUserInput: true,
+                alternateRole: true,
+                userValues: { apiKey: 'gk-test', modelId: 'gemini-demo' },
+                createdAt: 0,
+                updatedAt: 0,
+                profileSnapshot: {
+                    profileId: 'demo:google',
+                    profileVersion: 1,
+                    providerBaseId: 'google',
+                    providerBaseVersion: 1,
+                    adapterKind: 'google-gemini',
+                    auth: { kind: 'x-goog-api-key', fields: ['apiKey'] },
+                    endpoint: { kind: 'static', url: 'https://demo.test/v1beta/models' },
+                    modelId: 'gemini-demo',
+                    schema: [
+                        { key: 'apiKey', type: 'string', label: 'API Key', secret: true, mapsTo: { target: 'auth', path: 'apiKey' } },
+                        { key: 'modelId', type: 'string', label: 'Model', default: 'gemini-demo', mapsTo: { target: 'body', path: 'model' } },
+                    ],
+                    uiSchema: { groups: [], fields: [] },
+                    defaults: {},
+                    headerTemplate: { 'Content-Type': 'application/json' },
+                    capabilities: ['streaming'],
+                },
+            },
+        ]
+        const formated = [
+            { role: 'system', content: 'Main system' },
+            { role: 'assistant', content: 'Bot greeting' },
+            { role: 'user', content: 'Static lore', cachePoint: true },
+            { role: 'system', content: 'Past Summary' },
+            { role: 'user', content: 'Tail' },
+        ]
+
+        // Anthropic native preset
+        harness.chat = {
+            id: 'chat-ant',
+            useModelPreset: true,
+            modelBinding: { main: 'preset-ant', separateAux: false, aux: {} },
+        }
+        const antRes = await requestChatDataMain({
+            formated,
+            bias: {},
+            useStreaming: false,
+            previewBody: true,
+        } as any, 'model')
+        expect(antRes.type).toBe('success')
+        const antBody = JSON.parse(antRes.result as string).body
+        expect(antBody.system).toBe('Main system')
+        expect(antBody.messages).toEqual([
+            { role: 'user', content: [{ type: 'text', text: ' ' }] },
+            { role: 'assistant', content: [{ type: 'text', text: 'Bot greeting' }] },
+            {
+                role: 'user',
+                content: [
+                    { type: 'text', text: 'Static lore', cache_control: { type: 'ephemeral' } },
+                    { type: 'text', text: 'Past Summary' },
+                    { type: 'text', text: 'Tail' },
+                ],
+            },
+        ])
+
+        // Gemini native preset
+        harness.chat = {
+            id: 'chat-gem',
+            useModelPreset: true,
+            modelBinding: { main: 'preset-gem', separateAux: false, aux: {} },
+        }
+        const gemRes = await requestChatDataMain({
+            formated,
+            bias: {},
+            useStreaming: false,
+            previewBody: true,
+        } as any, 'model')
+        expect(gemRes.type).toBe('success')
+        const gemBody = JSON.parse(gemRes.result as string).body
+        expect(gemBody.systemInstruction).toEqual({ parts: [{ text: 'Main system' }] })
+        expect(gemBody.contents).toEqual([
+            { role: 'user', parts: [{ text: ' ' }] },
+            { role: 'model', parts: [{ text: 'Bot greeting' }] },
+            { role: 'user', parts: [{ text: 'Static lore\n\nPast Summary\n\nTail' }] },
+        ])
     })
 })

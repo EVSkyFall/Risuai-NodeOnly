@@ -462,6 +462,9 @@ export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
             while(formated.length > 0 && formated[0].role === 'system'){
                 if(systemPrompt){
                     systemPrompt.content += '\n\n' + formated[0].content
+                    if(formated[0].cachePoint){
+                        systemPrompt.cachePoint = true
+                    }
                 }
                 else{
                     systemPrompt = formated[0]
@@ -472,7 +475,11 @@ export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
 
         for(let i=0;i<formated.length;i++){
             if(formated[i].role === 'system'){
-                formated[i].content = db.systemContentReplacement ? db.systemContentReplacement.replace('{{slot}}', formated[i].content) : `system: ${formated[i].content}`
+                // Leave content unprefixed when systemContentReplacement is empty
+                // (e.g. preset default '' or user-cleared field): forcing a literal
+                // `"system: "` prefix triggers role-spoofing false positives on
+                // upstream classifiers such as Vertex Gemini.
+                formated[i].content = db.systemContentReplacement ? db.systemContentReplacement.replace('{{slot}}', () => formated[i].content) : formated[i].content
                 formated[i].role = db.systemRoleReplacement || 'user'
             }
         }
@@ -521,8 +528,16 @@ export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
     }
 
     if(flags.includes(LLMFlags.mustStartWithUserInput)){
-        if(formated.length === 0 || formated[0].role !== 'user'){
-            formated.unshift({
+        // Preserve any leading consecutive `system` prefix (present when
+        // hasFullSystemPrompt kept leading system messages in `formated`):
+        // insert the filler `user` turn immediately after the leading system
+        // prefix so native adapters still extract `systemInstruction`/`system`.
+        let firstNonSystem = 0
+        while(firstNonSystem < formated.length && formated[firstNonSystem].role === 'system'){
+            firstNonSystem++
+        }
+        if(firstNonSystem >= formated.length || formated[firstNonSystem].role !== 'user'){
+            formated.splice(firstNonSystem, 0, {
                 role: 'user',
                 content: ' '
             })
@@ -1053,10 +1068,16 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // left over from a profile swap (its UI toggle is hidden on the new kind). Sequence
     // shaping (alternate role / user-first) is adapter-agnostic and applies to all kinds.
     const foldSystem = kind === 'openai-compatible' && preset.foldSystemPrompt === true
+    // Native `google-gemini` / `anthropic-messages` adapters demote non-leading
+    // `system` messages themselves and own cache-boundary-aware turn merging;
+    // delegating `preset.alternateRole` to them keeps non-leading `system`
+    // turns merged cleanly with adjacent `user` turns without merging across
+    // prompt-cache boundaries inside `reformater()`.
+    const adapterHandlesAlternateRole = kind === 'google-gemini' || kind === 'anthropic-messages'
     const presetFlags: LLMFlags[] = []
     if (!foldSystem) presetFlags.push(LLMFlags.hasFullSystemPrompt)
     else if (preset.keepFirstSystemPrompt) presetFlags.push(LLMFlags.hasFirstSystemPrompt)
-    if (preset.alternateRole) presetFlags.push(LLMFlags.requiresAlternateRole)
+    if (preset.alternateRole && !adapterHandlesAlternateRole) presetFlags.push(LLMFlags.requiresAlternateRole)
     if (preset.startWithUserInput) presetFlags.push(LLMFlags.mustStartWithUserInput)
     // Keep the preset formatter isolated from caller-owned messages, as on the classic path.
     // Also guarded: reformater runs outside the request try below, so a throw returns
@@ -1102,6 +1123,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
                 messages, tools, fetchImpl,
                 structuredOutput,
                 anthropicCache1h: getDatabase().claude1HourCaching === true,
+                mergeAdjacentRoles: preset.alternateRole === true,
             }, credential)
             return {
                 type: 'success',
@@ -1139,6 +1161,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             // Prompt-cache breakpoints ride on message.cachePoint; this only picks
             // the TTL, matching the classic Anthropic path.
             anthropicCache1h: getDatabase().claude1HourCaching === true,
+            mergeAdjacentRoles: preset.alternateRole === true,
         }
         if (reportStatus) {
             safeStatus(() => startStatus(genId, { kind: statusKind, label: preset.name, chatId: arg.realChatId, phase: 'connecting', now: Date.now() }))
@@ -1307,6 +1330,7 @@ async function runModelPresetToolLoop(
                 // Tool turns are ordinary billed requests: without this the cache
                 // TTL silently drops back to 5 minutes for the whole tool loop.
                 anthropicCache1h: getDatabase().claude1HourCaching === true,
+                mergeAdjacentRoles: preset.alternateRole === true,
             },
             credential,
         ), abortSignal),

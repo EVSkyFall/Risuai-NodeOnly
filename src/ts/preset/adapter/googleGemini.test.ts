@@ -1202,4 +1202,282 @@ describe('context caching wiring', () => {
         )
         expect(result.usage).toEqual({ promptTokens: 10, completionTokens: 2, totalTokens: 12, cachedTokens: 7 })
     })
+
+    test('hoists only leading consecutive system messages and merges non-leading system cards in place without "system: " prefix', async () => {
+        const { fetchImpl, calls } = captureFetch(chatJson(100))
+        await sendGoogleChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'Leading rule 1' },
+                    { role: 'system', content: 'Leading rule 2' },
+                    { role: 'user', content: 'History user' },
+                    { role: 'assistant', content: 'History assistant' },
+                    { role: 'system', content: 'Past Summary: dynamic' },
+                    { role: 'system', content: 'Author Note: dynamic' },
+                    { role: 'system', content: 'postEverything: depth-0 lore' },
+                    { role: 'user', content: 'Current user tail' },
+                ],
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.systemInstruction).toEqual({
+            parts: [{ text: 'Leading rule 1\n\nLeading rule 2' }],
+        })
+        expect(calls[0].body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'History user' }] },
+            { role: 'model', parts: [{ text: 'History assistant' }] },
+            {
+                role: 'user',
+                parts: [{
+                    text: 'Past Summary: dynamic\n\nAuthor Note: dynamic\n\npostEverything: depth-0 lore\n\nCurrent user tail',
+                }],
+            },
+        ])
+        expect(JSON.stringify(calls[0].body.contents)).not.toContain('system:')
+    })
+
+    test('preserves cache boundary across adjacent user + non-leading system tail so dynamic tail cards never invalidate the cache', async () => {
+        const { fetchImpl, calls } = routedFetch(chatJson(10_000))
+        const turn1: AdapterChatMessage[] = [
+            { role: 'system', content: 'Fixed system' },
+            { role: 'user', content: 'Static lore cache block', cachePoint: true },
+            { role: 'system', content: 'Past Summary turn 1' },
+            { role: 'system', content: 'Author Note turn 1' },
+            { role: 'user', content: 'Tail turn 1' },
+        ]
+        await sendGoogleChatRequest(
+            makePreset(),
+            { messages: turn1, fetchImpl, cache: makeCacheContext() },
+            { apiKey: 'k' },
+        )
+        // Non-leading system cards do NOT merge across the cachePoint boundary
+        // into the cached user turn, and they merge cleanly with the tail user.
+        expect(calls[0].body.systemInstruction).toEqual({ parts: [{ text: 'Fixed system' }] })
+        expect(calls[0].body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'Static lore cache block' }] },
+            { role: 'user', parts: [{ text: 'Past Summary turn 1\n\nAuthor Note turn 1\n\nTail turn 1' }] },
+        ])
+        await vi.waitFor(() => expect(calls).toHaveLength(2))
+        expect(calls[1].method).toBe('POST')
+        expect(calls[1].body).toEqual({
+            model: 'models/gemini-demo',
+            ttl: '600s',
+            systemInstruction: { parts: [{ text: 'Fixed system' }] },
+            contents: [{ role: 'user', parts: [{ text: 'Static lore cache block' }] }],
+        })
+
+        // Turn 2 mutates the tail system cards and user input: the cached
+        // prefix (Fixed system + Static lore cache block) still hits.
+        const turn2: AdapterChatMessage[] = [
+            { role: 'system', content: 'Fixed system' },
+            { role: 'user', content: 'Static lore cache block', cachePoint: true },
+            { role: 'system', content: 'Past Summary turn 2' },
+            { role: 'system', content: 'Author Note turn 2' },
+            { role: 'user', content: 'Tail turn 2' },
+        ]
+        await sendGoogleChatRequest(
+            makePreset(),
+            { messages: turn2, fetchImpl, cache: makeCacheContext() },
+            { apiKey: 'k' },
+        )
+        expect(calls[2].body.cachedContent).toBe('cachedContents/created-1')
+        expect(calls[2].body.systemInstruction).toBeUndefined()
+        expect(calls[2].body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'Past Summary turn 2\n\nAuthor Note turn 2\n\nTail turn 2' }] },
+        ])
+    })
+
+    test('maps a cachePoint on a non-leading system message to its contents boundary (not boundary 0)', async () => {
+        const { fetchImpl, calls } = routedFetch(chatJson(10_000))
+        const messages: AdapterChatMessage[] = [
+            { role: 'system', content: 'Fixed system' },
+            { role: 'user', content: 'Turn 1' },
+            { role: 'assistant', content: 'Reply 1' },
+            { role: 'system', content: 'Mid static card', cachePoint: true },
+            { role: 'user', content: 'Turn 2 tail' },
+        ]
+        await sendGoogleChatRequest(
+            makePreset(),
+            { messages, fetchImpl, cache: makeCacheContext() },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'Turn 1' }] },
+            { role: 'model', parts: [{ text: 'Reply 1' }] },
+            { role: 'user', parts: [{ text: 'Mid static card' }] },
+            { role: 'user', parts: [{ text: 'Turn 2 tail' }] },
+        ])
+        await vi.waitFor(() => expect(calls).toHaveLength(2))
+        expect(calls[1].body).toEqual({
+            model: 'models/gemini-demo',
+            ttl: '600s',
+            systemInstruction: { parts: [{ text: 'Fixed system' }] },
+            contents: [
+                { role: 'user', parts: [{ text: 'Turn 1' }] },
+                { role: 'model', parts: [{ text: 'Reply 1' }] },
+                { role: 'user', parts: [{ text: 'Mid static card' }] },
+            ],
+        })
+    })
+
+    test('does not merge non-leading system text into a preceding tool functionResponse turn, and keeps image part ordering', async () => {
+        const { fetchImpl, calls } = captureFetch(chatJson(100))
+        await sendGoogleChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'user', content: 'look', images: [{ kind: 'image', base64: 'AAA', mime: 'image/png' }] },
+                    { role: 'system', content: 'image caption note' },
+                    { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'fn', arguments: '{}' }] },
+                    { role: 'tool', content: 'tool-out', toolCallId: 'c1', name: 'fn' },
+                    { role: 'system', content: 'post-tool system note' },
+                    { role: 'user', content: 'final ask' },
+                ],
+                tools: [{ name: 'fn', parameters: {} }],
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.contents).toEqual([
+            {
+                role: 'user',
+                parts: [
+                    { text: 'look' },
+                    { inlineData: { mimeType: 'image/png', data: 'AAA' } },
+                    { text: 'image caption note' },
+                ],
+            },
+            {
+                role: 'model',
+                parts: [{ functionCall: { id: 'c1', name: 'fn', args: {} } }],
+            },
+            {
+                role: 'user',
+                parts: [{ functionResponse: { id: 'c1', name: 'fn', response: { result: 'tool-out' } } }],
+            },
+            {
+                role: 'user',
+                parts: [{ text: 'post-tool system note\n\nfinal ask' }],
+            },
+        ])
+    })
+
+    test('sliding multi-depth cachePoints do not split earlier turns and never cause false prefix-mismatch invalidations', async () => {
+        const { fetchImpl, calls } = routedFetch(chatJson(10_000))
+        // Turn 1: automaticCachePoint places cachePoint on U1, U2, U3.
+        // Only the FINAL cachePoint (U3) may act as a split boundary; U1+Mid
+        // must merge from the start so when U1 loses its cachePoint on Turn 2,
+        // the cached prefix stays byte-identical.
+        const turn1: AdapterChatMessage[] = [
+            { role: 'system', content: 'Sys' },
+            { role: 'user', content: 'U1', cachePoint: true },
+            { role: 'system', content: 'Mid' },
+            { role: 'assistant', content: 'A1' },
+            { role: 'user', content: 'U2', cachePoint: true },
+            { role: 'assistant', content: 'A2' },
+            { role: 'user', content: 'U3', cachePoint: true },
+            { role: 'assistant', content: 'A3' },
+            { role: 'user', content: 'Tail 1' },
+        ]
+        await sendGoogleChatRequest(
+            makePreset(),
+            { messages: turn1, fetchImpl, cache: makeCacheContext() },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'U1\n\nMid' }] },
+            { role: 'model', parts: [{ text: 'A1' }] },
+            { role: 'user', parts: [{ text: 'U2' }] },
+            { role: 'model', parts: [{ text: 'A2' }] },
+            { role: 'user', parts: [{ text: 'U3' }] },
+            { role: 'model', parts: [{ text: 'A3' }] },
+            { role: 'user', parts: [{ text: 'Tail 1' }] },
+        ])
+        await vi.waitFor(() => expect(calls).toHaveLength(2))
+        expect(calls[1].method).toBe('POST')
+
+        // Turn 2: cachePoints slide forward (U1 no longer flagged); cached
+        // prefix up to boundary 5 must hit with zero invalidations.
+        const turn2: AdapterChatMessage[] = [
+            { role: 'system', content: 'Sys' },
+            { role: 'user', content: 'U1' },
+            { role: 'system', content: 'Mid' },
+            { role: 'assistant', content: 'A1' },
+            { role: 'user', content: 'U2', cachePoint: true },
+            { role: 'assistant', content: 'A2' },
+            { role: 'user', content: 'U3', cachePoint: true },
+            { role: 'assistant', content: 'A3' },
+            { role: 'user', content: 'Tail 1', cachePoint: true },
+            { role: 'assistant', content: 'A4' },
+            { role: 'user', content: 'Tail 2' },
+        ]
+        await sendGoogleChatRequest(
+            makePreset(),
+            { messages: turn2, fetchImpl, cache: makeCacheContext() },
+            { apiKey: 'k' },
+        )
+        expect(calls[2].body.cachedContent).toBe('cachedContents/created-1')
+        expect(calls.some((c) => c.method === 'DELETE')).toBe(false)
+    })
+
+    test('when explicit caching is off, cachePoint flags do not split adjacent user + non-leading system turns', async () => {
+        const { fetchImpl, calls } = captureFetch(chatJson(100))
+        await sendGoogleChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'Fixed system' },
+                    { role: 'user', content: 'Static lore', cachePoint: true },
+                    { role: 'system', content: 'Past Summary' },
+                    { role: 'user', content: 'Tail' },
+                ],
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'Static lore\n\nPast Summary\n\nTail' }] },
+        ])
+    })
+
+    test('mergeAdjacentRoles merges consecutive model turns without mutating signed or plain-text providerEcho parts, and empty leading system does not engage boundary-0 cache', async () => {
+        const signedEchoParts = [{ text: 'model-1', thoughtSignature: 'SIG-1' }]
+        const plainEchoParts = [{ text: 'plain-1' }]
+        const { fetchImpl, calls } = routedFetch(chatJson(10_000))
+        await sendGoogleChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: '', cachePoint: true },
+                    { role: 'user', content: 'u1' },
+                    { role: 'assistant', content: 'model-1', providerEcho: signedEchoParts },
+                    { role: 'assistant', content: 'model-2' },
+                    { role: 'user', content: 'u2' },
+                    { role: 'assistant', content: 'plain-1', providerEcho: plainEchoParts },
+                    { role: 'assistant', content: 'plain-2' },
+                    { role: 'user', content: 'u3' },
+                ],
+                mergeAdjacentRoles: true,
+                cache: makeCacheContext(),
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.systemInstruction).toBeUndefined()
+        expect(calls[0].body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'u1' }] },
+            { role: 'model', parts: [{ text: 'model-1', thoughtSignature: 'SIG-1' }, { text: 'model-2' }] },
+            { role: 'user', parts: [{ text: 'u2' }] },
+            { role: 'model', parts: [{ text: 'plain-1\n\nplain-2' }] },
+            { role: 'user', parts: [{ text: 'u3' }] },
+        ])
+        // Retained providerEcho arrays AND their inner part objects were never mutated.
+        expect(signedEchoParts).toEqual([{ text: 'model-1', thoughtSignature: 'SIG-1' }])
+        expect(plainEchoParts).toEqual([{ text: 'plain-1' }])
+        // No boundary-0 cache created when systemInstruction is empty/omitted.
+        await new Promise((r) => setTimeout(r, 20))
+        expect(calls).toHaveLength(1)
+    })
 })

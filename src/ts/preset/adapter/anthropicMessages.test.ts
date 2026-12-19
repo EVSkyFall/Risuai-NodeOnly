@@ -974,3 +974,156 @@ describe('streaming usage across events', () => {
         expect(parseAnthropicStreamDelta('message_start', { message: {} })).toBeNull()
     })
 })
+
+describe('non-leading system message preservation', () => {
+    test('hoists only leading consecutive system messages and keeps mid-/tail system cards in place as plain user turns', async () => {
+        const { fetchImpl, calls } = captureFetch(
+            jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
+        )
+        await sendAnthropicChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'Leading 1' },
+                    { role: 'system', content: 'Leading 2' },
+                    { role: 'user', content: 'History user' },
+                    { role: 'assistant', content: 'History reply' },
+                    { role: 'system', content: 'Past Summary' },
+                    { role: 'system', content: 'Author Note' },
+                    { role: 'user', content: 'Tail user' },
+                ],
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.system).toBe('Leading 1\n\nLeading 2')
+        expect(calls[0].body.messages).toEqual([
+            { role: 'user', content: [{ type: 'text', text: 'History user' }] },
+            { role: 'assistant', content: [{ type: 'text', text: 'History reply' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Past Summary' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Author Note' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Tail user' }] },
+        ])
+        expect(JSON.stringify(calls[0].body.messages)).not.toContain('system:')
+    })
+
+    test('places cache_control on the non-leading system turn itself without promoting top-level system to a cache block', async () => {
+        const { fetchImpl, calls } = captureFetch(
+            jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
+        )
+        await sendAnthropicChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'Fixed system' },
+                    { role: 'user', content: 'Turn 1' },
+                    { role: 'assistant', content: 'Reply 1' },
+                    { role: 'system', content: 'Mid static card', cachePoint: true },
+                    { role: 'user', content: 'Tail user' },
+                ],
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        // Top-level system was not flagged, so it stays a plain string and does
+        // not consume one of the 4 breakpoint slots.
+        expect(calls[0].body.system).toBe('Fixed system')
+        expect(calls[0].body.messages).toEqual([
+            { role: 'user', content: [{ type: 'text', text: 'Turn 1' }] },
+            { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Mid static card', cache_control: { type: 'ephemeral' } }] },
+            { role: 'user', content: [{ type: 'text', text: 'Tail user' }] },
+        ])
+    })
+
+    test('keeps leading system cache breakpoint independent from non-leading system cache breakpoints within the 4-slot budget', async () => {
+        const { fetchImpl, calls } = captureFetch(
+            jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
+        )
+        await sendAnthropicChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'Fixed system', cachePoint: true },
+                    { role: 'user', content: 'Turn 1' },
+                    { role: 'system', content: 'Mid card', cachePoint: true },
+                    { role: 'user', content: 'Turn 2' },
+                ],
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.system).toEqual([
+            { type: 'text', text: 'Fixed system', cache_control: { type: 'ephemeral' } },
+        ])
+        expect(calls[0].body.messages).toEqual([
+            { role: 'user', content: [{ type: 'text', text: 'Turn 1' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Mid card', cache_control: { type: 'ephemeral' } }] },
+            { role: 'user', content: [{ type: 'text', text: 'Turn 2' }] },
+        ])
+    })
+
+    test('mergeAdjacentRoles merges consecutive user + non-leading system turns as separate content blocks while preserving cache_control', async () => {
+        const { fetchImpl, calls } = captureFetch(
+            jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
+        )
+        await sendAnthropicChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'Fixed system' },
+                    { role: 'user', content: 'Static lore', cachePoint: true },
+                    { role: 'system', content: 'Past Summary' },
+                    { role: 'user', content: 'Tail user' },
+                    { role: 'assistant', content: 'Part 1' },
+                    { role: 'assistant', content: 'Part 2' },
+                ],
+                mergeAdjacentRoles: true,
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.system).toBe('Fixed system')
+        expect(calls[0].body.messages).toEqual([
+            {
+                role: 'user',
+                content: [
+                    { type: 'text', text: 'Static lore', cache_control: { type: 'ephemeral' } },
+                    { type: 'text', text: 'Past Summary' },
+                    { type: 'text', text: 'Tail user' },
+                ],
+            },
+            {
+                role: 'assistant',
+                content: [
+                    { type: 'text', text: 'Part 1' },
+                    { type: 'text', text: 'Part 2' },
+                ],
+            },
+        ])
+    })
+
+    test('omits empty non-leading system messages without cachePoint or images so no empty text block is emitted', async () => {
+        const { fetchImpl, calls } = captureFetch(
+            jsonResponse({ content: [{ type: 'text', text: 'ok' }] }),
+        )
+        await sendAnthropicChatRequest(
+            makePreset(),
+            {
+                messages: [
+                    { role: 'system', content: 'Lead' },
+                    { role: 'user', content: 'Hi' },
+                    { role: 'system', content: '' },
+                    { role: 'assistant', content: 'Hello' },
+                ],
+                fetchImpl,
+            },
+            { apiKey: 'k' },
+        )
+        expect(calls[0].body.system).toBe('Lead')
+        expect(calls[0].body.messages).toEqual([
+            { role: 'user', content: [{ type: 'text', text: 'Hi' }] },
+            { role: 'assistant', content: [{ type: 'text', text: 'Hello' }] },
+        ])
+    })
+})

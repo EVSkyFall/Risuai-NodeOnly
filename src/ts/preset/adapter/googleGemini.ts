@@ -222,15 +222,20 @@ async function prepareGeminiBody(
     delete prepared.body.model
 
     const { system, chat, systemCachePoint } = collectSystemAndChat(options.messages)
-    const { contents, cacheBoundary } = toGeminiContents(chat)
-    // A cachePoint carried only by system messages (cache prompt card /
-    // automaticCachePoint landing on the system role) used to be dropped when
-    // collectSystemAndChat hoisted those messages into systemInstruction,
+    const { contents, cacheBoundary } = toGeminiContents(chat, {
+        preserveLastCacheBoundary: options.cache?.promptCaching?.enabled === true,
+        mergeAdjacentRoles: options.mergeAdjacentRoles === true,
+    })
+    // A cachePoint carried only by leading system messages (cache prompt card /
+    // automaticCachePoint landing on the leading system role) used to be dropped
+    // when collectSystemAndChat hoisted those messages into systemInstruction,
     // silently disabling caching. When the chat side has no cachePoint of its
     // own, fall back to boundary 0 = "cache the systemInstruction only": an
-    // empty cached-prefix of contents plus the full systemInstruction. A chat
-    // cachePoint always wins (it is the deeper, larger cacheable prefix).
-    const resolvedBoundary = cacheBoundary ?? (systemCachePoint ? 0 : null)
+    // empty cached-prefix of contents plus the full systemInstruction (only when
+    // a non-empty systemInstruction is actually emitted). A chat cachePoint
+    // (including one on a non-leading system message kept in chat) always wins
+    // (it is the deeper, larger cacheable prefix).
+    const resolvedBoundary = cacheBoundary ?? (system.length > 0 && systemCachePoint ? 0 : null)
     prepared.body.contents = contents
     if (system.length > 0) {
         prepared.body.systemInstruction = { parts: [{ text: system }] }
@@ -272,30 +277,41 @@ function toGeminiFunctionDeclaration(tool: AdapterToolDef): Record<string, unkno
 function collectSystemAndChat(messages: AdapterChatMessage[]): {
     system: string
     chat: AdapterChatMessage[]
-    // True when any system message carried a cachePoint. These messages are
-    // hoisted into systemInstruction (which the cache always covers anyway), so
-    // their cachePoint would otherwise vanish; the caller folds it into a
-    // boundary-0 (systemInstruction-only) cache when the chat side has none.
+    // True when any leading system message carried a cachePoint. Only the
+    // leading consecutive system prefix is hoisted into systemInstruction
+    // (which the cache always covers), so its cachePoint would otherwise
+    // vanish; the caller folds it into a boundary-0 (systemInstruction-only)
+    // cache when the chat side has none. System messages appearing after the
+    // first non-system turn remain in `chat` in place so dynamic tail cards
+    // (e.g. Past Summary, Author's Note, postEverything) preserve recency and
+    // do not invalidate the top-level systemInstruction cache.
     systemCachePoint: boolean
 } {
     const systems: string[] = []
-    const chat: AdapterChatMessage[] = []
     let systemCachePoint = false
-    for (const message of messages) {
-        if (message.role === 'system') {
-            systems.push(message.content)
-            if (message.cachePoint) systemCachePoint = true
-        } else {
-            // tool / user / assistant flow into the wire builder, which maps tool
-            // results to functionResponse parts on a user turn (Gemini shape).
-            chat.push(message)
-        }
+    let i = 0
+    while (i < messages.length && messages[i].role === 'system') {
+        systems.push(messages[i].content)
+        if (messages[i].cachePoint) systemCachePoint = true
+        i++
     }
-    return { system: systems.join('\n\n'), chat, systemCachePoint }
+    return { system: systems.join('\n\n'), chat: messages.slice(i), systemCachePoint }
 }
 
 // Build Gemini `contents`. Consecutive tool messages collapse into one `user`
 // turn of `functionResponse` parts (Gemini answers tool calls on the user role).
+// Non-leading `system` messages stay in original order and serialize as plain
+// `user` text (without a literal `"system: "` prefix, which triggers Vertex
+// role-spoofing false positives). Adjacent plain `user` turns merge into one
+// `user` content to satisfy Gemini's user/model alternation rule — EXCEPT right
+// after the final active `cachePoint` boundary when explicit caching is enabled
+// (merging across that boundary would fold turn-varying tail text into the
+// cached prefix and break prefix hashing / empty-suffix guards) or right after
+// a `functionResponse` tool turn. Earlier (non-final) cachePoints do NOT split
+// turns, so sliding multi-depth cachePoints (e.g. automaticCachePoint) never
+// reshape earlier contents and trigger false prefix-mismatch invalidations.
+// When `mergeAdjacentRoles` is enabled (`preset.alternateRole`), adjacent
+// assistant ("model") turns also merge without mutating `providerEcho`.
 // Assistant ("model") turns emit thought parts first (carrying thoughtSignature),
 // then text, then functionCall parts — each functionCall echoing the signature
 // Gemini issued, which thinking models require on the follow-up request.
@@ -305,12 +321,16 @@ function collectSystemAndChat(messages: AdapterChatMessage[]): {
 // message flagged cachePoint (Anthropic allows multiple incremental points;
 // Gemini's single continuous prefix folds them to the deepest = the largest
 // cacheable prefix). Tracking happens here, in the same pass that collapses
-// tool turns, so the index can never drift from the wire shape. System
-// messages never reach this function (collectSystemAndChat hoists them into
-// systemInstruction), so a chat-side cachePoint here always wins; a cachePoint
-// carried ONLY by system messages yields null here and is folded into a
-// boundary-0 (systemInstruction-only) cache by prepareGeminiBody.
-function toGeminiContents(chat: AdapterChatMessage[]): {
+// tool and adjacent user turns, so the index can never drift from the wire
+// shape. Leading system messages never reach this function (collectSystemAndChat
+// hoists only the leading prefix into systemInstruction), so any chat-side
+// cachePoint (including one on a non-leading system message) wins here; a
+// cachePoint carried ONLY by leading system messages yields null here and is
+// folded into a boundary-0 (systemInstruction-only) cache by prepareGeminiBody.
+function toGeminiContents(
+    chat: AdapterChatMessage[],
+    options: { preserveLastCacheBoundary?: boolean; mergeAdjacentRoles?: boolean } = {},
+): {
     contents: GeminiContent[]
     cacheBoundary: number | null
 } {
@@ -318,11 +338,31 @@ function toGeminiContents(chat: AdapterChatMessage[]): {
     let pendingFnResponses: GeminiPart[] = []
     let cacheBoundary: number | null = null
     let pendingCachePoint = false
+    // Only split adjacent same-role turns at the FINAL cachePoint, and only
+    // when explicit Gemini context caching is actually active on this request.
+    let splitAtIndex = -1
+    if (options.preserveLastCacheBoundary) {
+        for (let i = chat.length - 1; i >= 0; i--) {
+            if (chat[i].cachePoint) {
+                splitAtIndex = i
+                break
+            }
+        }
+    }
+    const mergeAdjacentModels = options.mergeAdjacentRoles === true
+    // True when `out[out.length - 1]` is a plain user turn (not a tool
+    // functionResponse turn) that has not been closed by `splitAtIndex`.
+    let canMergeIntoLastUser = false
+    // True when `out[out.length - 1]` is a model turn that has not been closed
+    // by `splitAtIndex` (used only when `mergeAdjacentModels` is on).
+    let canMergeIntoLastModel = false
 
     const flush = () => {
         if (pendingFnResponses.length > 0) {
             out.push({ role: 'user', parts: pendingFnResponses })
             pendingFnResponses = []
+            canMergeIntoLastUser = false
+            canMergeIntoLastModel = false
             // A collapsed tool turn carried a cachePoint: the boundary lands
             // after the content it was folded into.
             if (pendingCachePoint) {
@@ -332,7 +372,7 @@ function toGeminiContents(chat: AdapterChatMessage[]): {
         }
     }
 
-    for (const message of chat) {
+    for (const [index, message] of chat.entries()) {
         if (message.role === 'tool') {
             const functionResponse: NonNullable<GeminiPart['functionResponse']> = {
                 name: message.name ?? '',
@@ -346,20 +386,79 @@ function toGeminiContents(chat: AdapterChatMessage[]): {
             continue
         }
         flush()
+        const closesActiveCache = index === splitAtIndex
         if (message.role === 'assistant') {
             // Verbatim re-send of the model's own parts (thoughtSignatures intact)
             // when captured this request; reconstruct for history-restored turns.
+            // Shallow-copy providerEcho arrays so merging a later model turn
+            // never mutates the caller's retained echo array.
             const parts = Array.isArray(message.providerEcho)
-                ? (message.providerEcho as GeminiPart[])
+                ? (message.providerEcho as GeminiPart[]).slice()
                 : toModelParts(message)
-            out.push({ role: 'model', parts })
+            if (mergeAdjacentModels && canMergeIntoLastModel && out.length > 0) {
+                mergeParts(out[out.length - 1].parts, parts)
+            } else {
+                out.push({ role: 'model', parts })
+            }
+            canMergeIntoLastUser = false
+            canMergeIntoLastModel = !closesActiveCache
         } else {
-            out.push({ role: 'user', parts: toUserParts(message) })
+            // Both `user` and non-leading `system` messages serialize as plain
+            // `user` turns without any literal `"system: "` prefix.
+            const parts = toUserParts(message)
+            if (canMergeIntoLastUser && out.length > 0) {
+                mergeParts(out[out.length - 1].parts, parts)
+            } else {
+                out.push({ role: 'user', parts })
+            }
+            canMergeIntoLastUser = !closesActiveCache
+            canMergeIntoLastModel = false
         }
         if (message.cachePoint) cacheBoundary = out.length
     }
     flush()
     return { contents: out, cacheBoundary }
+}
+
+function isPlainTextPart(part: GeminiPart | undefined): part is { text: string } {
+    return part !== undefined
+        && typeof part.text === 'string'
+        && part.thought === undefined
+        && part.thoughtSignature === undefined
+        && part.inlineData === undefined
+        && part.functionCall === undefined
+        && part.functionResponse === undefined
+}
+
+// Merge `nextParts` onto an existing content's `targetParts` without mutating
+// any part objects in place (callers may retain `providerEcho` part objects for
+// verbatim re-send on later turns). Adjacent plain text parts join with `\n\n`
+// (avoiding stray separators around empty placeholder text parts); multimodal
+// and signed parts append in order.
+function mergeParts(targetParts: GeminiPart[], nextParts: GeminiPart[]): void {
+    if (nextParts.length === 0) return
+    if (nextParts.length === 1 && isPlainTextPart(nextParts[0]) && nextParts[0].text === '') {
+        return
+    }
+    if (targetParts.length === 1 && isPlainTextPart(targetParts[0]) && targetParts[0].text === '') {
+        targetParts.splice(0, 1, ...nextParts)
+        return
+    }
+    const prevLast = targetParts[targetParts.length - 1]
+    const nextFirst = nextParts[0]
+    if (isPlainTextPart(prevLast) && isPlainTextPart(nextFirst)) {
+        if (nextFirst.text.length > 0) {
+            targetParts[targetParts.length - 1] = {
+                ...prevLast,
+                text: prevLast.text.length > 0
+                    ? `${prevLast.text}\n\n${nextFirst.text}`
+                    : nextFirst.text,
+            }
+        }
+        targetParts.push(...nextParts.slice(1))
+        return
+    }
+    targetParts.push(...nextParts)
 }
 
 // A user turn: the text part (when non-empty) followed by one inlineData part per

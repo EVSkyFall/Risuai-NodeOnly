@@ -188,6 +188,7 @@ async function prepareAnthropicBody(
         chat,
         cacheControl,
         ANTHROPIC_MAX_CACHE_BREAKPOINTS - (cacheSystem ? 1 : 0),
+        options.mergeAdjacentRoles === true,
     )
     if (system.length > 0) {
         // A cachePoint that landed on a system message (the cache card's default
@@ -237,18 +238,34 @@ function collectSystemAndChat(messages: AdapterChatMessage[]): {
     systemCachePoint: boolean
     chat: AdapterChatMessage[]
 } {
+    // Only the leading consecutive `system` prefix belongs in top-level
+    // `body.system`. Non-leading `system` messages stay in `chat` in their
+    // original position and serialize as plain `user` turns (without a
+    // `"system: "` prefix) so dynamic mid-/tail cards preserve recency and do
+    // not invalidate the top-level prompt cache. Empty non-leading system
+    // messages (e.g. a depth_prompt whose CBS evaluated to '') that carry no
+    // images or cachePoint are omitted so they cannot emit an empty text block
+    // that Anthropic rejects with 400 (previously they dissolved into `system`).
     const systems: string[] = []
-    const chat: AdapterChatMessage[] = []
     let systemCachePoint = false
-    for (const message of messages) {
-        if (message.role === 'system') {
-            systems.push(message.content)
-            systemCachePoint ||= message.cachePoint === true
-        } else {
-            // tool / user / assistant are all carried into the wire builder,
-            // which groups tool results onto a user turn (Anthropic shape).
-            chat.push(message)
+    let i = 0
+    while (i < messages.length && messages[i].role === 'system') {
+        systems.push(messages[i].content)
+        systemCachePoint ||= messages[i].cachePoint === true
+        i++
+    }
+    const chat: AdapterChatMessage[] = []
+    for (; i < messages.length; i++) {
+        const message = messages[i]
+        if (
+            message.role === 'system'
+            && message.content.length === 0
+            && !message.cachePoint
+            && !(message.images && message.images.length > 0)
+        ) {
+            continue
         }
+        chat.push(message)
     }
     return { system: systems.join('\n\n'), systemCachePoint, chat }
 }
@@ -256,12 +273,19 @@ function collectSystemAndChat(messages: AdapterChatMessage[]): {
 // Build the Anthropic message array. Consecutive tool-role messages are merged
 // into ONE user message carrying multiple `tool_result` blocks (Anthropic
 // requires every tool_use to be answered in the immediately following user
-// turn). Assistant turns emit thinking blocks first, then text, then tool_use —
-// the order Anthropic requires when thinking is enabled.
+// turn). Non-leading `system` messages stay in place and serialize as plain
+// `user` turns. By default turns are not merged so each flagged turn retains
+// its own `cache_control` breakpoint; when `mergeAdjacentRoles` is enabled
+// (`preset.alternateRole`), consecutive same-role turns are combined by
+// appending their content block arrays so role alternation holds WITHOUT
+// moving or invalidating any per-block `cache_control` breakpoint. Assistant
+// turns emit thinking blocks first, then text, then tool_use — the order
+// Anthropic requires when thinking is enabled.
 function toAnthropicWireMessages(
     chat: AdapterChatMessage[],
     cacheControl: AnthropicCacheControl,
     breakpointBudget: number,
+    mergeAdjacentRoles = false,
 ): AnthropicWireMessage[] {
     const out: AnthropicWireMessage[] = []
     let pendingToolResults: AnthropicContentBlock[] = []
@@ -277,9 +301,17 @@ function toAnthropicWireMessages(
         breakpointBudget > 0 ? flagged.slice(-breakpointBudget) : [],
     )
 
+    const pushOrMerge = (role: 'user' | 'assistant', content: AnthropicContentBlock[]) => {
+        if (mergeAdjacentRoles && out.length > 0 && out[out.length - 1].role === role) {
+            out[out.length - 1].content.push(...content)
+        } else {
+            out.push({ role, content })
+        }
+    }
+
     const flushToolResults = () => {
         if (pendingToolResults.length > 0) {
-            out.push({ role: 'user', content: pendingToolResults })
+            pushOrMerge('user', pendingToolResults)
             pendingToolResults = []
         }
     }
@@ -323,13 +355,13 @@ function toAnthropicWireMessages(
             if (marked.has(index)) {
                 markCachePoint(content)
             }
-            out.push({ role: 'assistant', content })
+            pushOrMerge('assistant', content)
         } else {
             const content = toUserBlocks(message)
             if (marked.has(index)) {
                 markCachePoint(content)
             }
-            out.push({ role: 'user', content })
+            pushOrMerge('user', content)
         }
     }
     flushToolResults()

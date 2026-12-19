@@ -227,4 +227,8 @@ export interface AdapterChatOptions {
     // Gemini context caching (see AdapterCacheContext). Absent => caching off,
     // the request is byte-identical to before.
     cache?: AdapterCacheContext
+    // Merge consecutive same-role turns inside adapters that demote non-leading
+    // `system` messages themselves (`google-gemini`, `anthropic-messages`) while
+    // preserving prompt-cache boundaries. Driven by `ModelPreset.alternateRole`.
+    mergeAdjacentRoles?: boolean
 }

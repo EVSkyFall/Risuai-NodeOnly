@@ -233,7 +233,7 @@ export async function requestClaude(arg:RequestDataArgumentExtended):Promise<req
                 else{
                     addClaudeChat({
                         role: 'user',
-                        content: "System: " + chat.content,
+                        content: chat.content,
                         cache: chat.cachePoint
                     })
                 }

@@ -629,7 +629,7 @@ export function populateDatabaseDefaults(data:Database):Database{
     data.customQuotesData ??= ['“','”','‘','’']
     data.groupOtherBotRole ??= 'user'
     data.customAPIFormat ??= LLMFormat.OpenAICompatible
-    data.systemContentReplacement ??= `system: {{slot}}`
+    data.systemContentReplacement ??= ''
     data.systemRoleReplacement ??= 'user'
     data.vertexAccessToken ??= ''
     data.vertexAccessTokenExpires ??= 0

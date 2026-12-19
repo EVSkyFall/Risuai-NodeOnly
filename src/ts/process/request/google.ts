@@ -65,15 +65,14 @@ export async function requestGoogleCloudVertex(arg:RequestDataArgumentExtended):
     let reformatedChat:GeminiChat[] = []
     let systemPrompt = ''
 
-    if(formated[0].role === 'system'){
-        systemPrompt = formated[0].content
+    while(formated.length > 0 && formated[0].role === 'system'){
+        systemPrompt = systemPrompt ? systemPrompt + '\n\n' + formated[0].content : formated[0].content
         formated.shift()
     }
 
     for(let i=0;i<formated.length;i++){
         const chat = formated[i]
   
-        const prevChat = reformatedChat[reformatedChat.length-1]
         const qRole = 
             chat.role === 'user' ? 'user' :
             chat.role === 'assistant' ? 'model' :
@@ -116,21 +115,16 @@ export async function requestGoogleCloudVertex(arg:RequestDataArgumentExtended):
             }
     
             reformatedChat.push({
-                role: chat.role === 'user' ? 'user' : 'model',
+                role: chat.role === 'assistant' ? 'model' : 'user',
                 parts: geminiParts,
             });        }
         else if(chat.role === 'system'){
-            if(prevChat?.role === 'user'){
-                reformatedChat[reformatedChat.length-1].parts[0].text += '\nsystem:' + chat.content
-            }
-            else{
-                reformatedChat.push({
-                    role: "user",
-                    parts: [{
-                        text: chat.role + ':' + chat.content
-                    }]
-                })
-            }
+            reformatedChat.push({
+                role: "user",
+                parts: [{
+                    text: chat.content
+                }]
+            })
         }
         else if(chat.role === 'assistant' || chat.role === 'user'){
             reformatedChat.push({

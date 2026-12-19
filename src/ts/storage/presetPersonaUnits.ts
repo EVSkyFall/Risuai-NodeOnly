@@ -501,8 +501,9 @@ function computePresetBootDirty(
         }
 
         // An entry leaving a field undefined causes setPreset() to emit its
-        // empty-entry fallback (e.g. '' vs setDatabase's 'system: {{slot}}').
-        // When root merely holds setDatabase({})'s boot default, that is not an edit.
+        // empty-entry fallback (e.g. '' vs an older DB's legacy 'system: {{slot}}').
+        // When root merely holds setDatabase({})'s current or legacy boot default,
+        // that is not an unmirrored user edit.
         const empVal = appliedEmptyUnit[key]
         const sameAsEmptyEntry = (selVal === undefined && empVal === undefined)
             || (selVal !== undefined && empVal !== undefined && deepEqualNormalizedNodes(selVal, empVal))
@@ -510,7 +511,8 @@ function computePresetBootDirty(
             const defVal = defaultUnit[key]
             const sameAsDefaultRoot = (curVal === undefined && defVal === undefined)
                 || (curVal !== undefined && defVal !== undefined && deepEqualNormalizedNodes(curVal, defVal))
-            if (sameAsDefaultRoot) {
+            const isLegacySystemReplacementDefault = key === 'systemContentReplacement' && curVal === 'system: {{slot}}'
+            if (sameAsDefaultRoot || isLegacySystemReplacementDefault) {
                 continue
             }
         }

@@ -648,6 +648,43 @@ describe('Section 1 base test & Traps 1–10: Presets and Personas', () => {
         expect(server.strippedDb.botPresets[0].temperature).toBe(25)
     })
 
+    test('Trap 3b: legacy boot default systemContentReplacement ("system: {{slot}}") in saved root does not mark an undefined preset entry dirty or bake the legacy prefix into the preset', async () => {
+        const rawServerDb = {
+            botPresets: [{
+                id: 'id-x',
+                name: 'Preset X',
+                mainPrompt: 'Original X',
+                jailbreak: 'jb',
+                globalNote: '',
+                temperature: 80,
+                maxContext: 4000,
+                maxResponse: 300,
+                frequencyPenalty: 70,
+                PresensePenalty: 70,
+                formatingOrder: ['main', 'chats'],
+                promptPreprocess: false,
+                bias: [],
+                ooba: structuredClone(presetTemplate.ooba),
+                ainconfig: structuredClone(presetTemplate.ainconfig),
+            }],
+            botPresetsId: 0,
+            // Legacy DB saved the old boot default while the preset entry omitted it.
+            systemContentReplacement: 'system: {{slot}}',
+            characters: [],
+        }
+
+        const server = new MockServer(rawServerDb)
+        const tabA = await createLiveTabHarness(server)
+
+        expect(liveUnitSyncState.isPresetDirty(getDatabase())).toBe(false)
+
+        // Saving an unrelated root edit must not flush 'system: {{slot}}' into botPresets[0].
+        getDatabase().customCSS = '/* unrelated edit */'
+        const res = await tabA.loop.flushWithRetries(emptyToSave({ root: true }))
+        expect(res).toBe('saved')
+        expect(server.strippedDb.botPresets[0].systemContentReplacement).toBeUndefined()
+    })
+
     test('Section 2 boot recovery: real pre-existing root edit left by older code is captured once at boot', async () => {
         const presetX = makeSeedPreset('id-x', 'Preset X', { temperature: 80, mainPrompt: 'Old entry prompt' })
         const rawServerDb = populateDatabaseDefaults({

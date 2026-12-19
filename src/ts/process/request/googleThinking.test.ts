@@ -125,4 +125,99 @@ describe('Google Dynamic Vertex thinking request', () => {
         expect(preview.body.generation_config.thinkingConfig).toEqual(thinkingConfig)
         expect(preview.body.generation_config).not.toHaveProperty('thinkingBudget')
     })
+
+    test('extracts leading consecutive system messages and keeps mid-chat system messages in place without system: prefix', async () => {
+        harness.db.googleRequestModel = 'gemini-3.1-pro-preview'
+        const result = await requestGoogleCloudVertex({
+            aiModel: 'google-dynamic-vertex',
+            modelInfo: {
+                id: 'google-dynamic-vertex',
+                internalID: 'google-dynamic',
+                format: harness.formats.VertexAIGemini,
+                flags: [harness.flags.geminiThinking],
+                parameters: ['thinking_tokens'],
+            },
+            formated: [
+                { role: 'system', content: 'Lead 1' },
+                { role: 'system', content: 'Lead 2' },
+                { role: 'user', content: 'Turn 1' },
+                { role: 'assistant', content: 'Reply 1' },
+                { role: 'system', content: 'Past Summary' },
+                { role: 'user', content: 'Tail' },
+            ],
+            maxTokens: 256,
+            mode: 'model',
+            previewBody: true,
+            useStreaming: false,
+        } as never)
+        expect(result.type).toBe('success')
+        const parsed = JSON.parse(result.result as string)
+        expect(parsed.body.systemInstruction).toEqual({ parts: [{ text: 'Lead 1\n\nLead 2' }] })
+        expect(parsed.body.contents).toEqual([
+            { role: 'user', parts: [{ text: 'Turn 1' }] },
+            { role: 'model', parts: [{ text: 'Reply 1' }] },
+            { role: 'user', parts: [{ text: 'Past Summary\n\nTail' }] },
+        ])
+    })
+
+    test('handles user->system merge, multimodal user->system ordering, multimodal non-leading system as user, and empty formated', async () => {
+        harness.db.googleRequestModel = 'gemini-3.1-pro-preview'
+        const baseModel = {
+            id: 'google-dynamic-vertex',
+            internalID: 'google-dynamic',
+            format: harness.formats.VertexAIGemini,
+            flags: [harness.flags.geminiThinking, harness.flags.hasImageInput],
+            parameters: ['thinking_tokens'],
+        }
+
+        // 1. user (with image) -> system merges cleanly after the image without prefix
+        // 2. non-leading system carrying multimodals serializes as role 'user' (not 'model')
+        const result = await requestGoogleCloudVertex({
+            aiModel: 'google-dynamic-vertex',
+            modelInfo: baseModel,
+            formated: [
+                { role: 'user', content: 'Look', multimodals: [{ type: 'image', base64: 'data:image/png;base64,AAA' }] },
+                { role: 'system', content: 'Image note' },
+                { role: 'assistant', content: 'Seen' },
+                { role: 'system', content: 'System with image', multimodals: [{ type: 'image', base64: 'data:image/png;base64,BBB' }] },
+            ],
+            maxTokens: 256,
+            mode: 'model',
+            previewBody: true,
+            useStreaming: false,
+        } as never)
+        expect(result.type).toBe('success')
+        const parsed = JSON.parse(result.result as string)
+        expect(parsed.body.contents).toEqual([
+            {
+                role: 'user',
+                parts: [
+                    { text: 'Look' },
+                    { inlineData: { mimeType: 'image/png', data: 'AAA' } },
+                    { text: 'Image note' },
+                ],
+            },
+            { role: 'model', parts: [{ text: 'Seen' }] },
+            {
+                role: 'user',
+                parts: [
+                    { text: 'System with image' },
+                    { inlineData: { mimeType: 'image/png', data: 'BBB' } },
+                ],
+            },
+        ])
+
+        // 3. Empty formated array does not throw on leading system loop
+        const emptyRes = await requestGoogleCloudVertex({
+            aiModel: 'google-dynamic-vertex',
+            modelInfo: baseModel,
+            formated: [],
+            maxTokens: 256,
+            mode: 'model',
+            previewBody: true,
+            useStreaming: false,
+        } as never)
+        expect(emptyRes.type).toBe('success')
+        expect(JSON.parse(emptyRes.result as string).body.contents).toEqual([])
+    })
 })
