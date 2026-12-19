@@ -246,6 +246,48 @@ describe('journal decoding', () => {
             'anthropic-messages',
             '{"content":[{"type":"thinking","thinking":"deep"},{"type":"text","text":"claude says"}]}',
         )).toBe('<Thoughts>\ndeep\n</Thoughts>\n\nclaude says')
+        expect(recovery.decodeJsonJournal(
+            'google-interactions',
+            '{"status":"completed","steps":[{"type":"thought","summary":[{"type":"text","text":"plan"}]},{"type":"model_output","content":[{"type":"text","text":"interactions says"}]}]}',
+        )).toBe('<Thoughts>\nplan\n</Thoughts>\n\ninteractions says')
+    })
+
+    test('google-interactions SSE journal decodes thought_summary + text, stops at [DONE], preserves usage, and surfaces errors', async () => {
+        const { recovery } = await loadModules()
+        const journal =
+            'event: step.delta\ndata: {"event_type":"step.delta","delta":{"type":"thought_summary","content":{"type":"text","text":"reasoning"}}}\n\n'
+            + 'event: step.delta\ndata: {"event_type":"step.delta","delta":{"type":"text","text":"Hel"}}\n\n'
+            + 'event: step.delta\ndata: {"event_type":"step.delta","delta":{"type":"text","text":"lo"}}\n\n'
+            + 'event: interaction.completed\ndata: {"event_type":"interaction.completed","interaction":{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Hello"}]}],"usage":{"total_input_tokens":100,"total_output_tokens":20,"total_cached_tokens":60,"total_thought_tokens":5}}}\n\n'
+            + 'event: done\ndata: [DONE]\n\n'
+        const decoded = await recovery.decodeStreamingJournalDetailed('google-interactions', sseStream(journal))
+        expect(decoded.text).toBe('<Thoughts>\nreasoning\n</Thoughts>\n\nHello')
+        expect(decoded.usage).toEqual({
+            promptTokens: 100,
+            completionTokens: 20,
+            cachedTokens: 60,
+            reasoningTokens: 5,
+        })
+
+        const errorJournal =
+            'event: step.delta\ndata: {"event_type":"step.delta","delta":{"type":"text","text":"partial"}}\n\n'
+            + 'event: error\ndata: {"event_type":"error","error":{"code":"too_many_requests","message":"Quota exceeded"}}\n\n'
+        await expect(
+            recovery.decodeStreamingJournalDetailed('google-interactions', sseStream(errorJournal)),
+        ).rejects.toThrowError(/Quota exceeded/)
+
+        const plainErrorJournal = 'event: error\ndata: upstream reset\n\n'
+        await expect(
+            recovery.decodeStreamingJournalDetailed('google-interactions', sseStream(plainErrorJournal)),
+        ).rejects.toThrowError(/upstream reset/)
+
+        const incompleteJournal =
+            'event: step.delta\ndata: {"event_type":"step.delta","delta":{"type":"text","text":"Partial answer"}}\n\n'
+            + 'event: interaction.completed\ndata: {"event_type":"interaction.completed","interaction":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"total_input_tokens":15,"total_output_tokens":30}}}\n\n'
+            + 'event: done\ndata: [DONE]\n\n'
+        const inc = await recovery.decodeStreamingJournalDetailed('google-interactions', sseStream(incompleteJournal))
+        expect(inc.text).toBe('Partial answer')
+        expect(inc.usage).toEqual({ promptTokens: 15, completionTokens: 30 })
     })
 })
 

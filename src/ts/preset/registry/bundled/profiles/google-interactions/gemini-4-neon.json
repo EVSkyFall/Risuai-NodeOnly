@@ -1,0 +1,57 @@
+{
+  "id": "google-interactions:gemini-4-neon",
+  "version": 1,
+  "updatedAt": 1797720000000,
+  "displayName": "Gemini 4 Neon (Interactions)",
+  "displayNameI18n": {
+    "ko": "Gemini 4 Neon (Interactions)"
+  },
+  "providerBaseId": "google-interactions",
+  "description": "Gemini 4 Neon via Google AI Studio Interactions API (native mid-conversation system_input).",
+  "descriptionI18n": {
+    "ko": "Gemini 4 Neon (Google AI Studio, Interactions API · 네이티브 system_input 지원)."
+  },
+  "tags": [
+    "google",
+    "gemini",
+    "interactions",
+    "reasoning",
+    "vision"
+  ],
+  "sortOrder": 296,
+  "modelId": "gemini-4-neon",
+  "endpoint": {
+    "kind": "static",
+    "url": "https://generativelanguage.googleapis.com/v1beta/interactions"
+  },
+  "auth": {
+    "kind": "x-goog-api-key",
+    "fields": [
+      "apiKey"
+    ]
+  },
+  "defaults": {},
+  "schema": [],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://ai.google.dev/gemini-api/docs/interactions",
+    "https://aistudio.google.com/docs/models/gemini-4-neon"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 65536
+  },
+  "recommendedTokenizer": "gemma",
+  "profileStatus": "current"
+}

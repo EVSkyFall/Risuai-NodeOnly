@@ -111,6 +111,12 @@ describe('validateFragment', () => {
         frag.profile.modelId = ''
         expect(validateFragment(frag).ok).toBe(true)
     })
+
+    it('accepts google-interactions adapterKind fragments', () => {
+        const frag = makeFragment()
+        frag.baseProvider.adapterKind = 'google-interactions'
+        expect(validateFragment(frag).ok).toBe(true)
+    })
 })
 
 describe('importFragment', () => {

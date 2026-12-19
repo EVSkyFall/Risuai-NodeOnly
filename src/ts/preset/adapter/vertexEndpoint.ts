@@ -37,19 +37,29 @@ export function buildVertexGeminiEndpointUrl(input: VertexEndpointInput): string
 }
 
 /**
- * Shared `https://{host}/v1/projects/{project}/locations/{location}` prefix
- * used by both Vertex endpoint builders. Regional locations use a
+ * Builds the Vertex AI Gemini Interactions API endpoint URL
+ * (`.../v1beta1/projects/{project}/locations/{location}/interactions`).
+ * Unlike `generateContent`, the Interactions API takes the model id inside the
+ * JSON request body rather than the URL path, so this returns the complete URL.
+ */
+export function buildVertexGeminiInteractionsEndpointUrl(input: VertexEndpointInput): string {
+    return `${vertexBase(input, 'v1beta1')}/interactions`
+}
+
+/**
+ * Shared `https://{host}/{version}/projects/{project}/locations/{location}`
+ * prefix used by Vertex endpoint builders. Regional locations use a
  * `{location}-aiplatform.googleapis.com` host; the `global` location uses the
  * unprefixed `aiplatform.googleapis.com` host.
  */
-function vertexBase(input: VertexEndpointInput): string {
+function vertexBase(input: VertexEndpointInput, version: 'v1' | 'v1beta1' = 'v1'): string {
     const project = sanitize(input.project, 'project')
     const location = sanitize(input.location, 'location')
     const host =
         location === 'global'
             ? 'aiplatform.googleapis.com'
             : `${location}-aiplatform.googleapis.com`
-    return `https://${host}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}`
+    return `https://${host}/${version}/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}`
 }
 
 /**

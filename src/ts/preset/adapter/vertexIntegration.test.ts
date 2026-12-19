@@ -220,3 +220,25 @@ describe('Vertex Gemini native end-to-end (bundled registry)', () => {
         expect(prepared.headers['X-Vertex-AI-LLM-Shared-Request-Type']).toBe('priority')
     })
 })
+
+describe('Vertex Gemini Interactions end-to-end (bundled registry)', () => {
+    test('resolves bundled vertex-gemini-interactions:gemini-4-neon through SA OAuth to v1beta1 interactions URL', async () => {
+        const { cache, calls } = stubCache('ya29.interactions')
+        const preset = bundledPreset('vertex-gemini-interactions:gemini-4-neon', {})
+
+        const prepared = await prepareAdapterRequest({
+            preset,
+            credential: { apiKey: VALID_SA_JSON },
+            tokenCache: cache,
+        })
+
+        expect(prepared.url).toBe(
+            'https://aiplatform.googleapis.com/v1beta1/projects/demo/locations/global/interactions',
+        )
+        expect(prepared.headers.Authorization).toBe('Bearer ya29.interactions')
+        expect(prepared.headers['Api-Revision']).toBe('2026-05-20')
+        expect(prepared.headers['X-Vertex-AI-LLM-Request-Type']).toBe('shared')
+        expect(resolveWireModelId(preset, { vendorName: 'Google Interactions' })).toBe('gemini-4-neon')
+        expect(calls).toHaveLength(1)
+    })
+})

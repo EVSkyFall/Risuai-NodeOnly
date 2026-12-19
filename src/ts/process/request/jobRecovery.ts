@@ -17,6 +17,7 @@ import { finishReroll } from './rerollRecovery'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
 import { parseAnthropicMessage, parseAnthropicStreamDelta } from 'src/ts/preset/adapter/anthropicMessages'
 import { parseGeminiResponse, parseGeminiStreamDelta } from 'src/ts/preset/adapter/googleGemini'
+import { parseGoogleInteractionsResponse, parseGoogleInteractionsSseEvent } from 'src/ts/preset/adapter/googleInteractions'
 import { extractErrorMessage } from 'src/ts/preset/adapter/error'
 import { formatReasoningParts } from 'src/ts/preset/adapter/reasoning'
 import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter/types'
@@ -156,6 +157,10 @@ export async function decodeStreamingJournalDetailed(
         } else if (kind === 'google-gemini') {
             if (event.data.length === 0) continue
             delta = parseGeminiStreamDelta(JSON.parse(event.data))
+        } else if (kind === 'google-interactions') {
+            const parsed = parseGoogleInteractionsSseEvent(event)
+            if (parsed === 'done') break
+            delta = parsed
         } else {
             // Same event handling as streamChatRequest (openai-compatible).
             if (event.data === '[DONE]') break
@@ -186,6 +191,7 @@ export function decodeJsonJournalDetailed(kind: string | null | undefined, text:
     const raw: unknown = JSON.parse(text)
     const response = kind === 'anthropic-messages' ? parseAnthropicMessage(raw)
         : kind === 'google-gemini' ? parseGeminiResponse(raw)
+        : kind === 'google-interactions' ? parseGoogleInteractionsResponse(raw)
         : parseChatCompletion(raw)
     return { text: formatReasoningParts(response.reasoning) + response.text, usage: response.usage }
 }

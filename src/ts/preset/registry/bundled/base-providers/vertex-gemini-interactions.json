@@ -1,0 +1,236 @@
+{
+  "id": "vertex-gemini-interactions",
+  "version": 1,
+  "displayName": "Vertex AI (Gemini Interactions)",
+  "adapterKind": "google-interactions",
+  "authKinds": [
+    "google-service-account"
+  ],
+  "endpointKinds": [
+    "static",
+    "vertex-gemini-interactions"
+  ],
+  "defaultHeaders": {
+    "Content-Type": "application/json",
+    "Api-Revision": "2026-05-20",
+    "X-Vertex-AI-LLM-Request-Type": "shared"
+  },
+  "defaultBody": {},
+  "requestSchema": [
+    {
+      "key": "serviceAccountJson",
+      "type": "string",
+      "label": "Service Account JSON",
+      "description": "Full Service Account JSON for OAuth token exchange. Needs the Vertex AI User role on the project.",
+      "required": true,
+      "secret": true,
+      "mapsTo": {
+        "target": "auth",
+        "path": "apiKey"
+      },
+      "descriptionI18n": {
+        "ko": "OAuth 토큰 교환용 Service Account 전체 JSON. 해당 프로젝트에 Vertex AI 사용자 역할이 필요해요."
+      }
+    },
+    {
+      "key": "location",
+      "type": "string",
+      "label": "Location",
+      "description": "Vertex AI region (e.g. us-central1, global). Defaults to global when left blank.",
+      "required": false,
+      "default": "global",
+      "mapsTo": {
+        "target": "custom",
+        "path": "location"
+      },
+      "descriptionI18n": {
+        "ko": "Vertex AI 리전 (예: us-central1, global). 비워두면 global이 됩니다."
+      }
+    },
+    {
+      "key": "projectId",
+      "type": "string",
+      "label": "Project ID",
+      "description": "Google Cloud project id. Leave blank to use the project_id from the Service Account JSON.",
+      "required": false,
+      "mapsTo": {
+        "target": "custom",
+        "path": "project"
+      },
+      "descriptionI18n": {
+        "ko": "Google Cloud 프로젝트 ID. 비워두면 Service Account JSON의 project_id를 사용합니다."
+      }
+    },
+    {
+      "key": "endpointUrl",
+      "type": "string",
+      "label": "Endpoint URL (override)",
+      "description": "Advanced: full Interactions endpoint URL. Leave blank to assemble from Location and Project ID. When set, this overrides both.",
+      "required": false,
+      "mapsTo": {
+        "target": "custom",
+        "path": "endpointUrl"
+      },
+      "descriptionI18n": {
+        "ko": "고급: 전체 Interactions 엔드포인트 URL. 비워두면 Location·Project ID로 자동 조립하며, 입력하면 그 둘보다 우선합니다."
+      }
+    },
+    {
+      "key": "modelId",
+      "type": "string",
+      "label": "Model ID",
+      "description": "Gemini model identifier sent in the Interactions request body. You can also type a custom model ID.",
+      "required": true,
+      "enum": [
+        { "value": "gemini-4-neon", "label": "Gemini 4 Neon" },
+        { "value": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen" },
+        { "value": "gemini-4-carbon", "label": "Gemini 4 Carbon" },
+        { "value": "gemini-4-argon", "label": "Gemini 4 Argon" }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "model"
+      },
+      "descriptionI18n": {
+        "ko": "Interactions 요청 본문에 보낼 Gemini 모델 ID. 커스텀 모델 ID도 직접 입력할 수 있습니다."
+      }
+    },
+    {
+      "key": "maxOutputTokens",
+      "type": "integer",
+      "label": "Max Output Tokens",
+      "min": 1,
+      "max": 65536,
+      "default": 32768,
+      "mapsTo": {
+        "target": "body",
+        "path": "generation_config.max_output_tokens"
+      }
+    },
+    {
+      "key": "stopSequences",
+      "type": "stringArray",
+      "label": "Stop Sequences",
+      "mapsTo": {
+        "target": "body",
+        "path": "generation_config.stop_sequences"
+      }
+    },
+    {
+      "key": "seed",
+      "type": "integer",
+      "label": "Seed",
+      "mapsTo": {
+        "target": "body",
+        "path": "generation_config.seed"
+      }
+    },
+    {
+      "key": "thinkingLevel",
+      "type": "string",
+      "label": "Thinking Level",
+      "enum": [
+        { "value": "low", "label": "Low" },
+        { "value": "medium", "label": "Medium" },
+        { "value": "high", "label": "High" },
+        { "value": "xhigh", "label": "Extra High" }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "generation_config.thinking_level"
+      }
+    },
+    {
+      "key": "thinkingSummaries",
+      "type": "string",
+      "label": "Thinking Summaries",
+      "description": "Control whether thought summaries are returned during reasoning ('auto' or 'none'). Leave on Default to omit.",
+      "enum": [
+        { "value": "", "label": "Default" },
+        { "value": "auto", "label": "Auto" },
+        { "value": "none", "label": "None" }
+      ],
+      "mapsTo": {
+        "target": "body",
+        "path": "generation_config.thinking_summaries"
+      },
+      "descriptionI18n": {
+        "ko": "추론 요약 반환 여부('auto' 또는 'none'). 기본값이면 필드를 보내지 않습니다."
+      }
+    },
+    {
+      "key": "store",
+      "type": "boolean",
+      "label": "Server-side Store",
+      "description": "Whether Vertex AI stores the interaction server-side. Off (false) keeps requests stateless (ZDR).",
+      "default": false,
+      "mapsTo": {
+        "target": "body",
+        "path": "store"
+      },
+      "descriptionI18n": {
+        "ko": "Vertex AI 서버에 인터랙션을 저장할지 여부. 끄면(false) 무상태(ZDR)로 동작합니다."
+      }
+    },
+    {
+      "key": "sharedRequestType",
+      "type": "string",
+      "label": "Shared Request Type",
+      "description": "Vertex shared-quota processing tier. Flex is ~50% cheaper but higher-latency; Priority is premium pricing with consistent low latency. Default is standard pay-as-you-go — pick Flex/Priority to opt in.",
+      "enum": [
+        { "value": "", "label": "Standard (no Flex/Priority)" },
+        { "value": "flex", "label": "Flex" },
+        { "value": "priority", "label": "Priority" }
+      ],
+      "mapsTo": {
+        "target": "header",
+        "path": "X-Vertex-AI-LLM-Shared-Request-Type"
+      },
+      "descriptionI18n": {
+        "ko": "Vertex 공유 할당량 처리 등급. Flex는 약 50% 저렴하지만 지연이 높고, Priority는 프리미엄 과금에 일관된 저지연이에요. 기본값은 standard 종량제 — Flex/Priority는 선택 시에만 적용돼요."
+      }
+    }
+  ],
+  "uiSchema": {
+    "groups": [
+      { "id": "credentials", "label": "Credentials", "order": 1, "labelI18n": { "ko": "인증 정보" } },
+      { "id": "project", "label": "Project", "order": 2, "labelI18n": { "ko": "프로젝트" } },
+      { "id": "model", "label": "Model", "order": 3, "labelI18n": { "ko": "모델" } },
+      { "id": "generation", "label": "Generation", "order": 4, "labelI18n": { "ko": "생성" } },
+      { "id": "reasoning", "label": "Reasoning", "order": 5, "labelI18n": { "ko": "추론" } },
+      { "id": "output", "label": "Output", "order": 6, "labelI18n": { "ko": "출력" } },
+      { "id": "quota", "label": "Quota", "order": 7, "labelI18n": { "ko": "할당량" } }
+    ],
+    "fields": [
+      { "key": "serviceAccountJson", "widget": "secret", "visibility": "basic", "group": "credentials", "order": 1 },
+      { "key": "location", "widget": "text", "visibility": "basic", "group": "project", "order": 1 },
+      { "key": "projectId", "widget": "text", "visibility": "advanced", "group": "project", "order": 2 },
+      {
+        "key": "endpointUrl",
+        "widget": "text",
+        "visibility": "advanced",
+        "group": "project",
+        "order": 3,
+        "placeholder": "https://aiplatform.googleapis.com/v1beta1/projects/PROJECT_ID/locations/global/interactions"
+      },
+      { "key": "modelId", "widget": "combobox", "visibility": "basic", "group": "model", "order": 1 },
+      { "key": "maxOutputTokens", "widget": "number-input", "visibility": "basic", "group": "generation", "order": 1 },
+      { "key": "stopSequences", "widget": "string-array", "visibility": "advanced", "group": "generation", "order": 2 },
+      { "key": "seed", "widget": "number-input", "visibility": "advanced", "group": "generation", "order": 3 },
+      { "key": "thinkingLevel", "widget": "select", "visibility": "basic", "group": "reasoning", "order": 1 },
+      { "key": "thinkingSummaries", "widget": "select", "visibility": "advanced", "group": "reasoning", "order": 2 },
+      { "key": "store", "widget": "toggle", "visibility": "advanced", "group": "output", "order": 1 },
+      { "key": "sharedRequestType", "widget": "select", "visibility": "advanced", "group": "quota", "order": 1 }
+    ]
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/interactions"
+  ]
+}

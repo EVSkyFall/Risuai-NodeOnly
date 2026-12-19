@@ -931,4 +931,51 @@ describe('buildPreparedRequest — Vertex project/location resolution', () => {
             }
         }
     })
+
+    test('vertex-gemini-interactions: assembles v1beta1 interactions URL and treats blank endpointUrl as optional', () => {
+        const preset = makePreset({
+            profileSnapshot: makeSnapshot({
+                adapterKind: 'google-interactions',
+                auth: { kind: 'google-service-account', fields: ['serviceAccountJson'] },
+                endpoint: { kind: 'vertex-gemini-interactions' },
+                schema: [
+                    { key: 'serviceAccountJson', type: 'string', label: 'SA', secret: true, mapsTo: { target: 'auth', path: 'apiKey' } },
+                    { key: 'projectId', type: 'string', label: 'Project', mapsTo: { target: 'custom', path: 'project' } },
+                    { key: 'location', type: 'string', label: 'Location', default: 'global', mapsTo: { target: 'custom', path: 'location' } },
+                    { key: 'endpointUrl', type: 'string', label: 'Override', mapsTo: { target: 'custom', path: 'endpointUrl' } },
+                ],
+            }),
+            userValues: { endpointUrl: '' },
+        })
+        const assembled = buildPreparedRequest({
+            preset,
+            credential: { apiKey: 'ya29.token' },
+            serviceAccountJson: SA_JSON,
+        })
+        expect(assembled.url).toBe(
+            'https://aiplatform.googleapis.com/v1beta1/projects/sa-project/locations/global/interactions',
+        )
+
+        const overridden = buildPreparedRequest({
+            preset: { ...preset, userValues: { endpointUrl: 'https://custom.example/interactions' } },
+            credential: { apiKey: 'ya29.token' },
+            serviceAccountJson: SA_JSON,
+        })
+        expect(overridden.url).toBe('https://custom.example/interactions')
+    })
+
+    test('static endpoint with default url treats blank endpointUrl override as optional fallback', () => {
+        const preset = makePreset({
+            profileSnapshot: makeSnapshot({
+                endpoint: { kind: 'static', url: 'https://generativelanguage.googleapis.com/v1beta/interactions' },
+                schema: [
+                    { key: 'apiKey', type: 'string', label: 'API Key', secret: true, mapsTo: { target: 'auth', path: 'apiKey' } },
+                    { key: 'endpointUrl', type: 'string', label: 'Override', mapsTo: { target: 'custom', path: 'endpointUrl' } },
+                ],
+            }),
+            userValues: { endpointUrl: '' },
+        })
+        const result = buildPreparedRequest({ preset, credential: { apiKey: 'sk' } })
+        expect(result.url).toBe('https://generativelanguage.googleapis.com/v1beta/interactions')
+    })
 })

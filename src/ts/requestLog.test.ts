@@ -394,6 +394,36 @@ describe('extractLegacyUsage', () => {
         })
     })
 
+    it('reads Gemini Interactions usage (top-level and interaction-wrapped)', () => {
+        expect(extractLegacyUsage({
+            usage: {
+                total_input_tokens: 120,
+                total_output_tokens: 45,
+                total_cached_tokens: 90,
+                total_thought_tokens: 15,
+            },
+        })).toEqual({
+            inputTokens: 120,
+            outputTokens: 45,
+            cachedTokens: 90,
+            reasoningTokens: 15,
+        })
+        expect(extractLegacyUsage({
+            event_type: 'interaction.completed',
+            interaction: {
+                usage: {
+                    total_input_tokens: 60,
+                    total_output_tokens: 12,
+                },
+            },
+        })).toEqual({
+            inputTokens: 60,
+            outputTokens: 12,
+            cachedTokens: undefined,
+            reasoningTokens: undefined,
+        })
+    })
+
     it('ignores non-matching objects', () => {
         expect(extractLegacyUsage({ ok: true })).toBeUndefined()
     })

@@ -862,4 +862,69 @@ describe('reformater non-leading system serialization', () => {
             { role: 'user', parts: [{ text: 'Static lore\n\nPast Summary\n\nTail' }] },
         ])
     })
+
+    test('requestModelPreset with google-interactions promotes mid-chat system after model to native system_input and keeps trailing system unprefixed', async () => {
+        harness.db.modelPresets = [
+            {
+                id: 'preset-gi',
+                name: 'Gemini Interactions Preset',
+                startWithUserInput: true,
+                alternateRole: true,
+                userValues: { apiKey: 'gk-test', modelId: 'gemini-4-neon' },
+                createdAt: 0,
+                updatedAt: 0,
+                profileSnapshot: {
+                    profileId: 'google-interactions:gemini-4-neon',
+                    profileVersion: 1,
+                    providerBaseId: 'google-interactions',
+                    providerBaseVersion: 1,
+                    adapterKind: 'google-interactions',
+                    auth: { kind: 'x-goog-api-key', fields: ['apiKey'] },
+                    endpoint: { kind: 'static', url: 'https://generativelanguage.googleapis.com/v1beta/interactions' },
+                    modelId: 'gemini-4-neon',
+                    schema: [
+                        { key: 'apiKey', type: 'string', label: 'API Key', secret: true, mapsTo: { target: 'auth', path: 'apiKey' } },
+                        { key: 'modelId', type: 'string', label: 'Model', default: 'gemini-4-neon', mapsTo: { target: 'body', path: 'model' } },
+                    ],
+                    uiSchema: { groups: [], fields: [] },
+                    defaults: {},
+                    headerTemplate: { 'Content-Type': 'application/json', 'Api-Revision': '2026-05-20' },
+                    capabilities: ['streaming', 'reasoning', 'vision', 'tools', 'json'],
+                },
+            },
+        ]
+        harness.chat = {
+            id: 'chat-gi',
+            useModelPreset: true,
+            modelBinding: { main: 'preset-gi', separateAux: false, aux: {} },
+        }
+        const res = await requestChatDataMain({
+            formated: [
+                { role: 'system', content: 'Main system' },
+                { role: 'assistant', content: 'Bot turn 1' },
+                { role: 'assistant', content: 'Bot turn 2' },
+                { role: 'system', content: 'Past Summary' },
+                { role: 'system', content: 'Author Note' },
+                { role: 'user', content: 'User tail' },
+                { role: 'system', content: 'PostEverything card' },
+            ],
+            bias: {},
+            useStreaming: false,
+            previewBody: true,
+        } as any, 'model')
+
+        expect(res.type).toBe('success')
+        const envelope = JSON.parse(res.result as string)
+        expect(envelope.url).toBe('https://generativelanguage.googleapis.com/v1beta/interactions')
+        expect(envelope.headers['Api-Revision']).toBe('2026-05-20')
+        expect(envelope.body.model).toBe('gemini-4-neon')
+        expect(envelope.body.system_instruction).toBe('Main system')
+        expect(envelope.body.store).toBe(false)
+        expect(envelope.body.input).toEqual([
+            { type: 'user_input', content: [{ type: 'text', text: ' ' }] },
+            { type: 'model_output', content: [{ type: 'text', text: 'Bot turn 1\n\nBot turn 2' }] },
+            { type: 'system_input', content: [{ type: 'text', text: 'Past Summary\n\nAuthor Note' }] },
+            { type: 'user_input', content: [{ type: 'text', text: 'User tail\n\nPostEverything card' }] },
+        ])
+    })
 })

@@ -224,5 +224,6 @@ describe("model preset chat counts", () => {
         expect(await ChatTokenizer.forPreset(preset("", ""), 0).tokenizeChat({
             ...message, name: sample, thoughts: [sample],
         }, { countThoughts: true })).toBe(count * 3 + 2)
+        expect(await ChatTokenizer.forPreset(preset("", "", "google-interactions"), 0).tokenizeChat(message)).toBe(count)
     })
 })

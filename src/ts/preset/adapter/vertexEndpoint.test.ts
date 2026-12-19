@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { ModelPresetAdapterError } from './error'
-import { buildVertexOpenAIEndpointUrl } from './vertexEndpoint'
+import { buildVertexGeminiInteractionsEndpointUrl, buildVertexOpenAIEndpointUrl } from './vertexEndpoint'
 
 describe('buildVertexOpenAIEndpointUrl', () => {
     test('builds a regional URL with location prefix', () => {
@@ -52,6 +52,17 @@ describe('buildVertexOpenAIEndpointUrl', () => {
     test('throws invalid-request when location has illegal characters', () => {
         expectInvalid(() => buildVertexOpenAIEndpointUrl({ project: 'p', location: 'us central1' }))
         expectInvalid(() => buildVertexOpenAIEndpointUrl({ project: 'p', location: 'us_central1' }))
+    })
+})
+
+describe('buildVertexGeminiInteractionsEndpointUrl', () => {
+    test('builds global and regional v1beta1 interactions URLs', () => {
+        expect(buildVertexGeminiInteractionsEndpointUrl({ project: 'demo-proj', location: 'global' })).toBe(
+            'https://aiplatform.googleapis.com/v1beta1/projects/demo-proj/locations/global/interactions',
+        )
+        expect(buildVertexGeminiInteractionsEndpointUrl({ project: 'demo-proj', location: 'us-central1' })).toBe(
+            'https://us-central1-aiplatform.googleapis.com/v1beta1/projects/demo-proj/locations/us-central1/interactions',
+        )
     })
 })
 

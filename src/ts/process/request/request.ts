@@ -26,6 +26,7 @@ import {
     sendChatRequest, streamChatRequest, previewChatRequest,
     sendAnthropicChatRequest, streamAnthropicChatRequest, previewAnthropicChatRequest,
     sendGoogleChatRequest, streamGoogleChatRequest, previewGoogleChatRequest,
+    sendGoogleInteractionsRequest, streamGoogleInteractionsRequest, previewGoogleInteractionsRequest,
     runToolLoop,
     type AdapterCacheContext,
     type AdapterChatMessage, type AdapterChatOptions, type AdapterChatResponse,
@@ -712,7 +713,7 @@ function buildPresetStructuredOutput(kind: AdapterKind, schema: string | undefin
     if (kind === 'openai-compatible' || kind === 'chatgpt') {
         return { openaiJsonSchema: getOpenAIJSONSchema(schema) }
     }
-    if (kind === 'google-gemini') {
+    if (kind === 'google-gemini' || kind === 'google-interactions') {
         return { googleResponseSchema: getGeneralJSONSchema(schema, ['$schema', 'additionalProperties']) }
     }
     return undefined
@@ -729,6 +730,7 @@ function sendModelPreset(
         case 'chatgpt': return collectChatGPT(streamChatGPT(preset, options))
         case 'anthropic-messages': return sendAnthropicChatRequest(preset, options, credential)
         case 'google-gemini': return sendGoogleChatRequest(preset, options, credential)
+        case 'google-interactions': return sendGoogleInteractionsRequest(preset, options, credential)
     }
 }
 
@@ -743,6 +745,7 @@ function streamModelPreset(
         case 'chatgpt': return streamChatGPT(preset, options)
         case 'anthropic-messages': return streamAnthropicChatRequest(preset, options, credential)
         case 'google-gemini': return streamGoogleChatRequest(preset, options, credential)
+        case 'google-interactions': return streamGoogleInteractionsRequest(preset, options, credential)
     }
 }
 
@@ -757,6 +760,7 @@ function previewModelPreset(
         case 'chatgpt': return previewChatGPT(preset, options)
         case 'anthropic-messages': return previewAnthropicChatRequest(preset, options, credential)
         case 'google-gemini': return previewGoogleChatRequest(preset, options, credential)
+        case 'google-interactions': return previewGoogleInteractionsRequest(preset, options, credential)
     }
 }
 
@@ -1068,12 +1072,15 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // left over from a profile swap (its UI toggle is hidden on the new kind). Sequence
     // shaping (alternate role / user-first) is adapter-agnostic and applies to all kinds.
     const foldSystem = kind === 'openai-compatible' && preset.foldSystemPrompt === true
-    // Native `google-gemini` / `anthropic-messages` adapters demote non-leading
-    // `system` messages themselves and own cache-boundary-aware turn merging;
-    // delegating `preset.alternateRole` to them keeps non-leading `system`
-    // turns merged cleanly with adjacent `user` turns without merging across
-    // prompt-cache boundaries inside `reformater()`.
-    const adapterHandlesAlternateRole = kind === 'google-gemini' || kind === 'anthropic-messages'
+    // Native `google-gemini` / `google-interactions` / `anthropic-messages`
+    // adapters handle non-leading `system` placement and turn merging
+    // themselves; delegating `preset.alternateRole` keeps mid-conversation
+    // `system_input` promotion and prompt-cache boundaries intact instead of
+    // letting `reformater()` pre-merge around them.
+    const adapterHandlesAlternateRole =
+        kind === 'google-gemini'
+        || kind === 'google-interactions'
+        || kind === 'anthropic-messages'
     const presetFlags: LLMFlags[] = []
     if (!foldSystem) presetFlags.push(LLMFlags.hasFullSystemPrompt)
     else if (preset.keepFirstSystemPrompt) presetFlags.push(LLMFlags.hasFirstSystemPrompt)

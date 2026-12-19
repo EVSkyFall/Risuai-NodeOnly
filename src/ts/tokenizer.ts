@@ -382,7 +382,7 @@ export class ChatTokenizer {
         const choices = [preset.tokenizerOverride, profile.recommendedTokenizer, getDatabase().customTokenizer]
         counter.presetTokenizer = choices.find((value): value is RegistryTokenizer =>
             tokenizerList.some(([key]) => key === value))
-            ?? (profile.adapterKind === 'google-gemini' ? 'gemma'
+            ?? (profile.adapterKind === 'google-gemini' || profile.adapterKind === 'google-interactions' ? 'gemma'
                 : profile.adapterKind === 'anthropic-messages' ? 'claude' : 'tik')
         counter.presetVision = vision
         return counter

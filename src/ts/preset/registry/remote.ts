@@ -242,17 +242,51 @@ export async function syncRemoteRegistry(force = false): Promise<SyncResult> {
     }
 }
 
+// Fork-bundled base providers that the upstream catalog may not ship yet.
+// Preserved atomically per `providerBaseId` when absent from `remote`, so
+// upstream deletion of unrelated profiles never resurrects stale entries and a
+// future upstream addition of the same base provider takes over cleanly without
+// cross-catalog baseProvider/profile tearing.
+const FORK_FALLBACK_BASE_IDS = [
+    'google-interactions',
+    'vertex-gemini-interactions',
+] as const
+
 // The official registry to read from: remote cache if present, else bundled.
 // Scoped to just the official entry so custom profiles never leak in.
 export function getOfficialRegistry(): RegistryCache {
     const remote = DBState.db.modelProfileRegistryCache?.registries?.[getBundledRegistryId()]
     if (remote?.profiles && Object.keys(remote.profiles).length > 0) {
-        // This profile is shipped with the Node server. The upstream catalog does not own it.
         const local = loadBundledRegistry().registries[getBundledRegistryId()]
+        const remoteBaseProviders = remote.baseProviders ?? {}
+        const fallbackBaseProviders: Record<string, BaseProviderDefinition> = {}
+        const fallbackProfiles: Record<string, ModelProfile> = {}
+
+        for (const baseId of FORK_FALLBACK_BASE_IDS) {
+            const localBase = local.baseProviders?.[baseId]
+            if (!localBase || remoteBaseProviders[baseId]) continue
+            fallbackBaseProviders[baseId] = localBase
+            for (const [profileId, profile] of Object.entries(local.profiles ?? {})) {
+                if (profile.providerBaseId === baseId) {
+                    fallbackProfiles[profileId] = profile
+                }
+            }
+        }
+
+        // `chatgpt:plan` is coupled to the Node server's OAuth routes and
+        // stays authoritative over remote entries.
         const entry = {
             ...remote,
-            profiles: { ...remote.profiles, 'chatgpt:plan': local.profiles['chatgpt:plan'] },
-            baseProviders: { ...remote.baseProviders, chatgpt: local.baseProviders.chatgpt },
+            profiles: {
+                ...fallbackProfiles,
+                ...remote.profiles,
+                'chatgpt:plan': local.profiles['chatgpt:plan'],
+            },
+            baseProviders: {
+                ...remoteBaseProviders,
+                ...fallbackBaseProviders,
+                chatgpt: local.baseProviders.chatgpt,
+            },
         }
         return { schemaVersion: 4, registries: { [getBundledRegistryId()]: entry } }
     }

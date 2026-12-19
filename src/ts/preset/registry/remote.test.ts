@@ -359,5 +359,41 @@ describe('getOfficialRegistry', () => {
         expect(reg.registries[getBundledRegistryId()]?.profiles?.['openai:gpt']).toBeTruthy()
         expect(reg.registries[getBundledRegistryId()].profiles['chatgpt:plan'].providerBaseId).toBe('chatgpt')
         expect(reg.registries[getBundledRegistryId()].baseProviders.chatgpt.adapterKind).toBe('chatgpt')
+        // Fork-bundled Interactions providers & profiles are preserved atomically when absent from remote
+        expect(reg.registries[getBundledRegistryId()].baseProviders['google-interactions'].adapterKind).toBe('google-interactions')
+        expect(reg.registries[getBundledRegistryId()].baseProviders['vertex-gemini-interactions'].adapterKind).toBe('google-interactions')
+        expect(reg.registries[getBundledRegistryId()].profiles['google-interactions:gemini-4-neon'].providerBaseId).toBe('google-interactions')
+        expect(reg.registries[getBundledRegistryId()].profiles['vertex-gemini-interactions:gemini-4-neon'].providerBaseId).toBe('vertex-gemini-interactions')
+        // Unrelated bundled profiles removed from remote are NOT resurrected
+        expect(reg.registries[getBundledRegistryId()].profiles['google:gemini-4-neon']).toBeUndefined()
+    })
+
+    it('lets remote take over google-interactions atomically when upstream publishes it (no baseProvider tearing)', () => {
+        mockDb.db.modelProfileRegistryCache = {
+            schemaVersion: 4,
+            registries: {
+                [getBundledRegistryId()]: {
+                    fetchedAt: 1,
+                    contentHash: 'h2',
+                    baseProviders: {
+                        'google-interactions': { id: 'google-interactions', adapterKind: 'google-interactions', displayName: 'Upstream Interactions' },
+                    },
+                    profiles: {
+                        'google-interactions:gemini-5': { id: 'google-interactions:gemini-5', providerBaseId: 'google-interactions' },
+                    },
+                },
+            },
+        }
+        const reg = getOfficialRegistry()
+        const entry = reg.registries[getBundledRegistryId()]
+        // Upstream google-interactions wins completely without injecting stale local profiles under it
+        expect(entry.baseProviders['google-interactions'].displayName).toBe('Upstream Interactions')
+        expect(entry.profiles['google-interactions:gemini-5']).toBeTruthy()
+        expect(entry.profiles['google-interactions:gemini-4-neon']).toBeUndefined()
+        // Meanwhile vertex-gemini-interactions (still absent from remote) remains preserved
+        expect(entry.baseProviders['vertex-gemini-interactions']).toBeTruthy()
+        expect(entry.profiles['vertex-gemini-interactions:gemini-4-neon']).toBeTruthy()
+        // chatgpt:plan stays authoritative
+        expect(entry.profiles['chatgpt:plan'].providerBaseId).toBe('chatgpt')
     })
 })

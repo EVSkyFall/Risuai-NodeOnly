@@ -4,6 +4,7 @@ import { ModelPresetAdapterError } from './error'
 import type { AdapterPreparedRequest, AdapterRequestContext } from './types'
 import {
     buildVertexGeminiEndpointUrl,
+    buildVertexGeminiInteractionsEndpointUrl,
     buildVertexOpenAIEndpointUrl,
     resolveVertexProject,
     VERTEX_CUSTOM_PATH_LOCATION,
@@ -87,12 +88,16 @@ function resolveEndpointUrl(
     // a base URL on profiles that ship with an empty endpoint.url
     // (e.g. openai-compatible:custom). Migration analyzer writes this value
     // into `userValues.endpointUrl` for custom OpenAI-compatible providers.
-    // Vertex kinds assemble their URL from project/location, so an absent or
-    // blank `endpointUrl` field there means "no override → assemble", not an
-    // error. For other kinds (e.g. openai-compatible:custom whose only URL
-    // source IS this field) a present-but-empty override stays a hard error.
+    // Vertex kinds assemble their URL from project/location, and static profiles
+    // that already ship a default `endpoint.url` (e.g. google-interactions) can
+    // fall back to it when an optional `endpointUrl` override field is left blank.
+    // For profiles with no fallback URL (e.g. openai-compatible:custom whose only
+    // URL source IS this field) a present-but-empty override stays a hard error.
     const overrideOptional =
-        snapshot.endpoint.kind === 'vertex-openai' || snapshot.endpoint.kind === 'vertex-gemini'
+        snapshot.endpoint.kind === 'vertex-openai'
+        || snapshot.endpoint.kind === 'vertex-gemini'
+        || snapshot.endpoint.kind === 'vertex-gemini-interactions'
+        || (snapshot.endpoint.kind === 'static' && !!snapshot.endpoint.url)
     const override = pickEndpointOverride(snapshot, userValues)
     if (override !== undefined && !(overrideOptional && override.trim().length === 0)) {
         if (override.length === 0) {
@@ -121,6 +126,11 @@ function resolveEndpointUrl(
     }
     if (snapshot.endpoint.kind === 'vertex-gemini') {
         return buildVertexGeminiEndpointUrl(
+            resolveVertexEndpointInput(snapshot, userValues, serviceAccountJson),
+        )
+    }
+    if (snapshot.endpoint.kind === 'vertex-gemini-interactions') {
+        return buildVertexGeminiInteractionsEndpointUrl(
             resolveVertexEndpointInput(snapshot, userValues, serviceAccountJson),
         )
     }

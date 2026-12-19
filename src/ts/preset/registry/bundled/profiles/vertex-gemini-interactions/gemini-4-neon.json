@@ -1,0 +1,56 @@
+{
+  "id": "vertex-gemini-interactions:gemini-4-neon",
+  "version": 1,
+  "updatedAt": 1797720000000,
+  "displayName": "Vertex AI - Gemini 4 Neon (Interactions)",
+  "displayNameI18n": {
+    "ko": "Vertex AI - Gemini 4 Neon (Interactions)"
+  },
+  "providerBaseId": "vertex-gemini-interactions",
+  "description": "Gemini 4 Neon on Vertex AI via Interactions API (native mid-conversation system_input).",
+  "descriptionI18n": {
+    "ko": "Vertex AI의 Gemini 4 Neon (Interactions API · 네이티브 system_input 지원)."
+  },
+  "tags": [
+    "vertex",
+    "google",
+    "gemini",
+    "interactions",
+    "reasoning",
+    "vision"
+  ],
+  "sortOrder": 847,
+  "modelId": "gemini-4-neon",
+  "endpoint": {
+    "kind": "vertex-gemini-interactions"
+  },
+  "auth": {
+    "kind": "google-service-account",
+    "fields": [
+      "serviceAccountJson"
+    ]
+  },
+  "defaults": {},
+  "schema": [],
+  "uiSchema": {
+    "groups": [],
+    "fields": []
+  },
+  "capabilities": [
+    "streaming",
+    "reasoning",
+    "vision",
+    "tools",
+    "json"
+  ],
+  "sourceUrls": [
+    "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/interactions"
+  ],
+  "limits": {
+    "known": true,
+    "contextWindowTokens": 1048576,
+    "maxOutputTokens": 65536
+  },
+  "recommendedTokenizer": "gemma",
+  "profileStatus": "current"
+}

@@ -123,7 +123,7 @@ export function extractLegacyUsage(response: unknown): RequestLogUsage | undefin
     const root = objectValue(response)
     if (!root) return undefined
 
-    const usage = objectValue(root.usage)
+    const usage = objectValue(root.usage) ?? objectValue(objectValue(root.interaction)?.usage)
     if (usage) {
         const promptTokens = numeric(usage.prompt_tokens)
         const completionTokens = numeric(usage.completion_tokens)
@@ -147,6 +147,26 @@ export function extractLegacyUsage(response: unknown): RequestLogUsage | undefin
                 inputTokens: (inputTokens ?? 0) + cacheRead + cacheCreation,
                 outputTokens,
                 cachedTokens: cacheRead,
+            }
+        }
+
+        // Gemini Interactions API (`total_input_tokens` / `total_output_tokens` /
+        // `total_cached_tokens` / `total_thought_tokens`).
+        const totalInput = numeric(usage.total_input_tokens)
+        const totalOutput = numeric(usage.total_output_tokens)
+        const totalCached = numeric(usage.total_cached_tokens)
+        const totalThought = numeric(usage.total_thought_tokens)
+        if (
+            totalInput !== undefined
+            || totalOutput !== undefined
+            || totalCached !== undefined
+            || totalThought !== undefined
+        ) {
+            return {
+                inputTokens: totalInput,
+                outputTokens: totalOutput,
+                cachedTokens: totalCached,
+                reasoningTokens: totalThought,
             }
         }
     }
