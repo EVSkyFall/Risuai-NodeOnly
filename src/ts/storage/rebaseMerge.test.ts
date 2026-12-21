@@ -84,6 +84,44 @@ describe('mergeServerDbWithTrackedLocalChanges', () => {
         expect(mergedDb.characters[1].chats[0]).toMatchObject({ id: "t", _placeholder: true })
         expect(server.characters[1].chats[0]).toEqual({ id: "t", _stub: true })
     })
+
+    test('promptPresetFolders merges per folder by id so concurrent folder creation in two tabs keeps both folders', () => {
+        const baseline = {
+            characters: [],
+            botPresets: [{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }],
+            botPresetsId: 0,
+            promptPresetFolders: [{ id: 'f-shared', name: 'Shared' }],
+        } as any
+        const server = {
+            characters: [],
+            botPresets: [{ id: 'p1', name: 'P1', folderId: 'f-remote' }, { id: 'p2', name: 'P2' }],
+            botPresetsId: 0,
+            promptPresetFolders: [{ id: 'f-shared', name: 'Shared' }, { id: 'f-remote', name: 'Remote Folder' }],
+        } as any
+        const local = {
+            characters: [],
+            botPresets: [{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2', folderId: 'f-local' }],
+            botPresetsId: 0,
+            promptPresetFolders: [{ id: 'f-shared', name: 'Shared' }, { id: 'f-local', name: 'Local Folder' }],
+        } as any
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server,
+            local,
+            toSave({ botPreset: true }) as any,
+            clone,
+            passChats,
+            new Set(),
+            baseline,
+        )
+        expect((mergedDb.promptPresetFolders ?? []).map((f: any) => f.id)).toEqual([
+            'f-shared',
+            'f-remote',
+            'f-local',
+        ])
+        expect(mergedDb.botPresets.find((p: any) => p.id === 'p1')?.folderId).toBe('f-remote')
+        expect(mergedDb.botPresets.find((p: any) => p.id === 'p2')?.folderId).toBe('f-local')
+    })
 })
 
 describe('withTrackedCharacters', () => {

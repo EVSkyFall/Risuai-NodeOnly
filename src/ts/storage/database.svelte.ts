@@ -3127,38 +3127,96 @@ import type { OnnxModelFiles } from '../process/transformers';
 import type { RisuModule } from '../process/modules';
 import { decodeRPack, encodeRPack } from '../rpack/rpack_js';
 import { DBState, selectedCharID } from '../stores.svelte';
+import { buildPresetZipEntries, formatBackupZipFilename } from '../preset/promptPresetOrganizer';
 import { LLMFlags, LLMFormat, LLMTokenizer } from '../model/modellist';
 import type { HypaModel } from '../process/memory/hypamemory';
 import type { SerializableHypaV3Data } from '../process/memory/hypav3';
 import { defaultHotkeys, type Hotkey } from '../defaulthotkeys';
 import type { OpenAIChat } from '../process/index.svelte';
 
-export async function downloadPreset(id:number, type:'json'|'risupreset'|'return' = 'json'){
-    saveCurrentPreset()
-    let db = getDatabase()
-    let pres = safeStructuredClone(db.botPresets[id])
-    console.log(pres)
+function sanitizePresetForExport(preset: botPreset): botPreset {
+    const pres = safeStructuredClone(preset)
     pres.openAIKey = ''
     pres.forceReplaceUrl = ''
     pres.forceReplaceUrl2 = ''
     pres.proxyKey = ''
-    pres.textgenWebUIStreamURL=  ''
-    pres.textgenWebUIBlockingURL=  ''
+    pres.textgenWebUIStreamURL = ''
+    pres.textgenWebUIBlockingURL = ''
+    return pres
+}
+
+async function encodeSanitizedPresetToRisup(pres: botPreset): Promise<Uint8Array> {
+    const buf = fflate.compressSync(encodeMsgpack({
+        presetVersion: 2,
+        type: 'preset',
+        preset: await encryptBuffer(
+            encodeMsgpack(pres),
+            'risupreset'
+        )
+    }))
+    return await encodeRPack(buf)
+}
+
+export async function encodePresetToRisup(preset: botPreset): Promise<{ data: botPreset; buf: Uint8Array }> {
+    const pres = sanitizePresetForExport(preset)
+    const buf = await encodeSanitizedPresetToRisup(pres)
+    return { data: pres, buf }
+}
+
+export async function exportPresetsAsZip(indices: number[]): Promise<{ count: number; filename: string }> {
+    saveCurrentPreset()
+    const db = getDatabase()
+    const presets = db.botPresets ?? []
+    const entries = buildPresetZipEntries(presets, db.promptPresetFolders ?? [], indices)
+    // Snapshot and sanitize synchronously before the first await so concurrent
+    // UI mutations or background syncs can never mismatch paths and contents.
+    const snapshot = entries
+        .map((entry) => {
+            const preset = presets[entry.index]
+            if (!preset) return null
+            return {
+                index: entry.index,
+                zipPath: entry.zipPath,
+                name: preset.name || `#${entry.index + 1}`,
+                preset: sanitizePresetForExport(preset),
+            }
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null)
+    if (snapshot.length === 0) {
+        return { count: 0, filename: '' }
+    }
+    const zipInput: Record<string, Uint8Array> = {}
+    for (const item of snapshot) {
+        try {
+            zipInput[item.zipPath] = await encodeSanitizedPresetToRisup(item.preset)
+        } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err)
+            throw new Error(`Failed to encode preset "${item.name}" (#${item.index + 1}): ${detail}`, { cause: err })
+        }
+    }
+    const count = Object.keys(zipInput).length
+    if (count === 0) {
+        return { count: 0, filename: '' }
+    }
+    // `.risup` payloads are already deflate-compressed inside RPack, so store
+    // mode (level 0) builds valid ZIP archives rapidly without double-compressing.
+    const zipBytes = fflate.zipSync(zipInput, { level: 0 })
+    const filename = formatBackupZipFilename()
+    await downloadFile(filename, zipBytes)
+    return { count, filename }
+}
+
+export async function downloadPreset(id:number, type:'json'|'risupreset'|'return' = 'json'){
+    saveCurrentPreset()
+    let db = getDatabase()
+    let pres = sanitizePresetForExport(db.botPresets[id])
+    console.log(pres)
 
     if(type === 'json'){
         downloadFile(pres.name + "_preset.json", Buffer.from(JSON.stringify(pres, null, 2)))
     }
     else if(type === 'risupreset' || type === 'return'){
-        const buf = fflate.compressSync(encodeMsgpack({
-            presetVersion: 2,
-            type: 'preset',
-            preset: await encryptBuffer(
-                encodeMsgpack(pres),
-                'risupreset'
-            )
-        }))
-
-        const buf2 = await encodeRPack(buf)
+        const buf2 = await encodeSanitizedPresetToRisup(pres)
 
         if(type === 'risupreset'){
             downloadFile(pres.name + "_preset.risup", buf2)

@@ -745,6 +745,7 @@ export function mergeServerDbWithTrackedLocalChanges(
     const excludedSharedRootKeys = new Set<string>([
         'characters',
         'botPresets',
+        'promptPresetFolders',
         'modules',
         'plugins',
         'pluginCustomStorage',
@@ -881,6 +882,29 @@ export function mergeServerDbWithTrackedLocalChanges(
         }
         if (localDb.botPresetsId !== undefined && Array.isArray(mergedDb.botPresets)) {
             mergedDb.botPresetsId = reanchorPresetIndex(mergedDb.botPresets, localDb.botPresets, localDb.botPresetsId)
+        }
+    }
+
+    // promptPresetFolders merge per folder by id (matching chatFolders) so
+    // concurrent folder creation in two tabs keeps both folders intact.
+    if (
+        baselineDb.promptPresetFolders !== undefined
+        || localDb.promptPresetFolders !== undefined
+        || latestDb.promptPresetFolders !== undefined
+    ) {
+        const bFolders = baselineDb.promptPresetFolders ?? []
+        const lFolders = localDb.promptPresetFolders ?? []
+        const rFolders = latestDb.promptPresetFolders ?? []
+        if (hasValidUniqueIds(bFolders) && hasValidUniqueIds(lFolders) && hasValidUniqueIds(rFolders)) {
+            mergedDb.promptPresetFolders = mergeEntriesById({
+                baseList: bFolders,
+                localList: lFolders,
+                remoteList: rFolders,
+                clone,
+                normalizeValue: normFn,
+            }).merged
+        } else if (!normalizedDeepEqual(lFolders, bFolders, normFn)) {
+            mergedDb.promptPresetFolders = clone(lFolders)
         }
     }
 

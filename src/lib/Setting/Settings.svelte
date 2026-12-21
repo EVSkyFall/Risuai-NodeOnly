@@ -335,7 +335,7 @@
             </div>
             {/key}
             {#if !$MobileGUI}
-                <button class="absolute top-2 right-2 hover:text-primary text-textcolor" onclick={() => {
+                <button class="absolute top-2 right-2 z-20 hover:text-primary text-textcolor" onclick={() => {
                     if(window.innerWidth >= 700){
                         settingsOpen.set(false)
                     }
